@@ -238,16 +238,11 @@ def token_for_slug(context: ContextTypes.DEFAULT_TYPE, slug: str, *, fingerprint
     return token
 
 
-def resolve_token_to_slug(
-    context: ContextTypes.DEFAULT_TYPE, token_or_slug: str, *, allow_legacy: bool = False
-) -> Optional[str]:
+def resolve_managed_slug(context: ContextTypes.DEFAULT_TYPE, token_or_slug: str) -> str | None:
     target = context.user_data.get(K_POST_TOKENS, {}).get(token_or_slug)
-    if target is not None:
-        return target[0]
     # Older raw slugs can open a fresh management view for the active blog.
-    if allow_legacy and is_valid_slug(token_or_slug):
-        return token_or_slug
-    return None
+    slug = target[0] if target is not None else token_or_slug
+    return slug if slug and is_valid_slug(slug) else None
 
 
 def resolve_post_action(context: ContextTypes.DEFAULT_TYPE, token: str) -> tuple[str, str] | None:

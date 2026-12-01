@@ -1,6 +1,6 @@
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal
 
 from telegram import Update
 from telegram.error import BadRequest, NetworkError, TelegramError
@@ -416,48 +416,64 @@ async def _submit_update_post(
     query: Any, context: ContextTypes.DEFAULT_TYPE, slug: str, payload: dict, *, fingerprint: str | None
 ) -> None:
     """Submit a confirmed update payload and render the outcome in place."""
-    user_id = query.from_user.id
-    user = users_data[user_id]
-    final_slug = payload.get("slug", slug)
-
     if fingerprint is None:
         await query.edit_message_text(MESSAGES["POST_ACTION_STALE"])
         return
-    action = await prepare_post_patch(context, user_id, "update", slug, payload, fingerprint, chat_id=safe_chat_id(query=query))
+    user = users_data[query.from_user.id]
+    data = await submit_post_patch(query, context, "update", slug, payload, fingerprint=fingerprint)
+    if data is None:
+        return
+
+    url = data.get("url")
+    new_slug = data.get("slug", payload.get("slug", slug))
+    keyboard = post_result_keyboard(new_slug, url, context, published=bool(payload["published_at"]))
+    with suppress(Exception):
+        await query.edit_message_text(
+            MESSAGES["POST_UPDATED_WITH_DETAILS"].format(slug=new_slug, url=url),
+            reply_markup=keyboard,
+            disable_web_page_preview=True,
+        )
+    user.last_action = {}
+    with suppress(Exception):
+        await save_users_data()
+
+
+async def submit_post_patch(
+    query: Any,
+    context: ContextTypes.DEFAULT_TYPE,
+    action_type: Literal["update", "togglepub"],
+    slug: str,
+    payload: dict,
+    *,
+    fingerprint: str,
+) -> dict | None:
+    """Verify and patch the post, returning its details on success."""
+    user_id = query.from_user.id
+    user = users_data[user_id]
+    action = await prepare_post_patch(
+        context, user_id, action_type, slug, payload, fingerprint, chat_id=safe_chat_id(query=query)
+    )
     if action is None:
         invalidate_posts_cache(context)
         await query.edit_message_text(MESSAGES["POST_ACTION_STALE"])
-        return
+        return None
     response, data = await api_call(
         "PATCH", user.api_key, slug=slug, payload=payload, retry=False
     )
-    success = http_2xx(response) or payload_ok(data)
-    if success:
+    if http_2xx(response) or payload_ok(data):
         invalidate_posts_cache(context)
-        url = data.get("url") if isinstance(data, dict) else None
-        new_slug = data.get("slug", final_slug) if isinstance(data, dict) else final_slug
-        keyboard = post_result_keyboard(new_slug, url, context, published=bool(payload["published_at"]))
-        try:
-            await query.edit_message_text(
-                MESSAGES["POST_UPDATED_WITH_DETAILS"].format(slug=new_slug, url=url), reply_markup=keyboard, disable_web_page_preview=True
-            )
-        except Exception:
-            pass
-        # Clear last action on success
-        try:
-            user.last_action = {}
-            await save_users_data()
-        except Exception:
-            pass
-    elif not definite_write_rejection(response):
-        invalidate_posts_cache(context)
-        await query.edit_message_text(with_status(MESSAGES["UPDATE_OUTCOME_UNKNOWN"], response))
-    elif response.status_code in (404, 410):
-        invalidate_posts_cache(context)
-        await query.edit_message_text(with_status(MESSAGES["FAILED_UPDATE_POST"], response))
+        return data if isinstance(data, dict) else {}
+
+    if action_type == "update":
+        failed, unknown = MESSAGES["FAILED_UPDATE_POST"], MESSAGES["UPDATE_OUTCOME_UNKNOWN"]
     else:
+        failed, unknown = MESSAGES["FAILED_TOGGLE_PUBLISH"], MESSAGES["PUBLISH_OUTCOME_UNKNOWN"]
+    rejected = definite_write_rejection(response)
+    if response is not None and rejected and response.status_code not in (404, 410):
         action["rejected"] = True
         await save_users_data()
-        await query.edit_message_text(
-            with_status(MESSAGES["FAILED_UPDATE_POST"], response), reply_markup=retry_keyboard(action)
-        )
+        await query.edit_message_text(with_status(failed, response), reply_markup=retry_keyboard(action))
+    else:
+        invalidate_posts_cache(context)
+        await query.edit_message_text(with_status(failed if rejected else unknown, response))
+    return None

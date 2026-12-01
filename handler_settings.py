@@ -219,7 +219,7 @@ async def retry_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "update":
         await _submit_update_post(query, context, slug, payload, fingerprint=fingerprint)
     elif action == "togglepub":
-        await apply_publish_toggle(query, context, user_id, slug, payload, fingerprint=fingerprint)
+        await apply_publish_toggle(query, context, slug, payload, fingerprint=fingerprint)
     elif action == "delete":
         target = DeleteTarget(users_data[user_id].api_key, slug, fingerprint)
         await schedule_delete_with_undo(update, context, target, retry_action=last)

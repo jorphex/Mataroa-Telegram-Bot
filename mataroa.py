@@ -16,7 +16,14 @@ from telegram.ext import (
     filters,
 )
 
-import handlers as h
+import handler_basic
+import handler_delete
+import handler_drafts
+import handler_lists
+import handler_posts
+import handler_preview
+import handler_settings
+import handler_utils
 from constants import (
     CB_CANCEL,
     CB_CHOICE_DRAFT,
@@ -171,58 +178,58 @@ def _workflow_conversation() -> ConversationHandler:
     return ConversationHandler(
         allow_reentry=True,
         entry_points=[
-            CommandHandler("start", _enter_workflow(h.start)),
-            CommandHandler("post", _enter_workflow(h.post)),
-            CommandHandler("new", _enter_workflow(h.new_command)),
-            CommandHandler("update", _enter_workflow(h.update_command)),
-            CommandHandler("delete", _enter_workflow(h.delete_command)),
-            CallbackQueryHandler(_enter_workflow(h.inline_edit_start), pattern=f"^{CB_EDIT_PREFIX}"),
-            CallbackQueryHandler(_enter_workflow(h.inline_delete_start), pattern=f"^{CB_DELETE_PREFIX}"),
+            CommandHandler("start", _enter_workflow(handler_basic.start)),
+            CommandHandler("post", _enter_workflow(handler_drafts.post)),
+            CommandHandler("new", _enter_workflow(handler_drafts.new_command)),
+            CommandHandler("update", _enter_workflow(handler_posts.update_command)),
+            CommandHandler("delete", _enter_workflow(handler_delete.delete_command)),
+            CallbackQueryHandler(_enter_workflow(handler_posts.inline_edit_start), pattern=f"^{CB_EDIT_PREFIX}"),
+            CallbackQueryHandler(_enter_workflow(handler_delete.inline_delete_start), pattern=f"^{CB_DELETE_PREFIX}"),
         ],
         states={
             ENTER_API_KEY: [
-                _workflow_text(h.enter_api_key, prompt=(K_API_KEY_PROMPT_ID, "REPLY_TO_API_KEY_PROMPT"))
+                _workflow_text(handler_basic.enter_api_key, prompt=(K_API_KEY_PROMPT_ID, "REPLY_TO_API_KEY_PROMPT"))
             ],
-            ENTER_TITLE: [_workflow_text(h.enter_title)],
+            ENTER_TITLE: [_workflow_text(handler_drafts.enter_title)],
             ENTER_BODY: [
-                _workflow_text(h.enter_body),
-                CommandHandler("done", h.draft_done),
-                CommandHandler("preview", h.draft_preview),
-                CommandHandler("clear", h.draft_clear),
-                _workflow_callback(h.draft_done, f"^{CB_DRAFT_DONE}:"),
-                _workflow_callback(h.draft_preview, f"^{CB_DRAFT_PREVIEW}:"),
-                _workflow_callback(h.rich_preview, f"^{CB_DRAFT_RICH_PREVIEW}:"),
-                _workflow_callback(h.draft_clear, f"^{CB_DRAFT_CLEAR}:"),
-                _workflow_callback(h.draft_save_cb, f"^{CB_DRAFT_SAVE}:"),
-                _workflow_callback(h.draft_undo_cb, f"^{CB_DRAFT_UNDO}:"),
-                _workflow_callback(h.template_insert_cb, f"^{CB_TMPL_PREFIX}"),
+                _workflow_text(handler_drafts.enter_body),
+                CommandHandler("done", handler_drafts.draft_done),
+                CommandHandler("preview", handler_drafts.draft_preview),
+                CommandHandler("clear", handler_drafts.draft_clear),
+                _workflow_callback(handler_drafts.draft_done, f"^{CB_DRAFT_DONE}:"),
+                _workflow_callback(handler_drafts.draft_preview, f"^{CB_DRAFT_PREVIEW}:"),
+                _workflow_callback(handler_preview.rich_preview, f"^{CB_DRAFT_RICH_PREVIEW}:"),
+                _workflow_callback(handler_drafts.draft_clear, f"^{CB_DRAFT_CLEAR}:"),
+                _workflow_callback(handler_drafts.draft_save_cb, f"^{CB_DRAFT_SAVE}:"),
+                _workflow_callback(handler_drafts.draft_undo_cb, f"^{CB_DRAFT_UNDO}:"),
+                _workflow_callback(handler_drafts.template_insert_cb, f"^{CB_TMPL_PREFIX}"),
             ],
-            ENTER_PUBLISH_CHOICE: [_workflow_callback(h.post_publish_choice, create_choice)],
+            ENTER_PUBLISH_CHOICE: [_workflow_callback(handler_posts.post_publish_choice, create_choice)],
             CONFIRM_POST: [
-                CallbackQueryHandler(h.confirm_post_handler, pattern=f"^{CB_SUBMIT_POST}(?::|$)"),
-                CallbackQueryHandler(h.rich_preview, pattern=f"^{CB_POST_RICH_PREVIEW}(?::|$)"),
-                _workflow_callback(h.post_publish_choice, create_choice, recover_preview=True),
+                CallbackQueryHandler(handler_posts.confirm_post_handler, pattern=f"^{CB_SUBMIT_POST}(?::|$)"),
+                CallbackQueryHandler(handler_preview.rich_preview, pattern=f"^{CB_POST_RICH_PREVIEW}(?::|$)"),
+                _workflow_callback(handler_posts.post_publish_choice, create_choice, recover_preview=True),
             ],
-            ENTER_UPDATE_SLUG: [_workflow_text(h.enter_update_slug, prompt=edit_prompt)],
-            ENTER_UPDATED_TITLE: [_workflow_text(h.enter_updated_title, prompt=edit_prompt)],
-            ENTER_UPDATED_BODY: [_workflow_text(h.enter_updated_body, prompt=edit_prompt)],
-            ENTER_PUBLISH_CHOICE_UPDATE: [_workflow_callback(h.update_publish_choice, update_choice)],
+            ENTER_UPDATE_SLUG: [_workflow_text(handler_posts.enter_update_slug, prompt=edit_prompt)],
+            ENTER_UPDATED_TITLE: [_workflow_text(handler_posts.enter_updated_title, prompt=edit_prompt)],
+            ENTER_UPDATED_BODY: [_workflow_text(handler_posts.enter_updated_body, prompt=edit_prompt)],
+            ENTER_PUBLISH_CHOICE_UPDATE: [_workflow_callback(handler_posts.update_publish_choice, update_choice)],
             CONFIRM_UPDATE: [
-                CallbackQueryHandler(h.toggle_slug_sync, pattern=f"^{CB_SLUGSYNC}(?::|$)"),
-                CallbackQueryHandler(h.rich_preview, pattern=f"^{CB_UPDATE_RICH_PREVIEW}(?::|$)"),
-                CallbackQueryHandler(h.confirm_post_handler, pattern=f"^{CB_SUBMIT_UPDATE}(?::|$)"),
-                _workflow_callback(h.update_publish_choice, update_choice, recover_preview=True),
+                CallbackQueryHandler(handler_posts.toggle_slug_sync, pattern=f"^{CB_SLUGSYNC}(?::|$)"),
+                CallbackQueryHandler(handler_preview.rich_preview, pattern=f"^{CB_UPDATE_RICH_PREVIEW}(?::|$)"),
+                CallbackQueryHandler(handler_posts.confirm_post_handler, pattern=f"^{CB_SUBMIT_UPDATE}(?::|$)"),
+                _workflow_callback(handler_posts.update_publish_choice, update_choice, recover_preview=True),
             ],
             ENTER_DELETE_SLUG: [
-                _workflow_text(h.enter_delete_slug, prompt=(K_DELETE_SLUG_PROMPT_ID, "STALE_DELETE_PROMPT"))
+                _workflow_text(handler_delete.enter_delete_slug, prompt=(K_DELETE_SLUG_PROMPT_ID, "STALE_DELETE_PROMPT"))
             ],
             CONFIRM_DELETE: [
-                CallbackQueryHandler(h.confirm_delete_handler, pattern=f"^{CB_CONFIRM_DELETE}(?::|$)")
+                CallbackQueryHandler(handler_delete.confirm_delete_handler, pattern=f"^{CB_CONFIRM_DELETE}(?::|$)")
             ],
         },
         fallbacks=[
-            CommandHandler("cancel", h.cancel),
-            _workflow_callback(h.cancel, f"^{CB_CANCEL}(?::|$)"),
+            CommandHandler("cancel", handler_basic.cancel),
+            _workflow_callback(handler_basic.cancel, f"^{CB_CANCEL}(?::|$)"),
         ],
     )
 
@@ -234,35 +241,35 @@ def _build_application(token: str) -> Application:
         .token(token)
         .update_queue(queue)
         .post_init(_register_command_menu)
-        .post_shutdown(h.close_http_client)
+        .post_shutdown(handler_utils.close_http_client)
         .build()
     )
     queue.application = application
 
-    application.add_handler(CallbackQueryHandler(h.guard_delete_countdown), group=-1)
+    application.add_handler(CallbackQueryHandler(handler_delete.guard_delete_countdown), group=-1)
     application.add_handler(_workflow_conversation())
 
-    application.add_handler(CommandHandler("list", h.list_command))
-    application.add_handler(CommandHandler("search", h.search_command))
-    application.add_handler(CommandHandler("help", h.help_command))
-    application.add_handler(CommandHandler("cancel", h.cancel))
-    application.add_handler(CommandHandler("save", h.save_draft_command))
-    application.add_handler(CommandHandler("drafts", h.drafts_command))
-    application.add_handler(CommandHandler("settings", h.settings_command))
-    application.add_handler(CommandHandler("status", h.status_command))
+    application.add_handler(CommandHandler("list", handler_lists.list_command))
+    application.add_handler(CommandHandler("search", handler_lists.search_command))
+    application.add_handler(CommandHandler("help", handler_basic.help_command))
+    application.add_handler(CommandHandler("cancel", handler_basic.cancel))
+    application.add_handler(CommandHandler("save", handler_drafts.save_draft_command))
+    application.add_handler(CommandHandler("drafts", handler_drafts.drafts_command))
+    application.add_handler(CommandHandler("settings", handler_settings.settings_command))
+    application.add_handler(CommandHandler("status", handler_settings.status_command))
 
     # Callback handlers outside conversations
-    application.add_handler(CallbackQueryHandler(h.list_callback, pattern=f"^{CB_LIST_PREFIX}"))
+    application.add_handler(CallbackQueryHandler(handler_lists.list_callback, pattern=f"^{CB_LIST_PREFIX}"))
     application.add_handler(
         CallbackQueryHandler(
-            h.drafts_callback,
+            handler_drafts.drafts_callback,
             pattern=f"^({CB_DRAFT_OPEN_PREFIX}|{CB_DRAFT_DELETE_PREFIX}|{CB_DRAFT_REPLACE_PREFIX}|{CB_DRAFT_BACK})",
         )
     )
-    application.add_handler(CallbackQueryHandler(h.toggle_publish_handler, pattern=f"^{CB_TOGGLEPUB_PREFIX}"))
-    application.add_handler(CallbackQueryHandler(h.settings_callback, pattern=f"^{CB_SETTINGS_PREFIX}"))
-    application.add_handler(CallbackQueryHandler(h.undo_delete_handler, pattern=f"^{CB_UNDO_DELETE_PREFIX}"))
-    application.add_handler(CallbackQueryHandler(h.retry_handler, pattern=f"^{CB_RETRY_PREFIX}"))
+    application.add_handler(CallbackQueryHandler(handler_lists.toggle_publish_handler, pattern=f"^{CB_TOGGLEPUB_PREFIX}"))
+    application.add_handler(CallbackQueryHandler(handler_settings.settings_callback, pattern=f"^{CB_SETTINGS_PREFIX}"))
+    application.add_handler(CallbackQueryHandler(handler_delete.undo_delete_handler, pattern=f"^{CB_UNDO_DELETE_PREFIX}"))
+    application.add_handler(CallbackQueryHandler(handler_settings.retry_handler, pattern=f"^{CB_RETRY_PREFIX}"))
     approval_actions = "|".join((
         CB_CONFIRM_DELETE, CB_SUBMIT_POST, CB_SUBMIT_UPDATE, CB_POST_RICH_PREVIEW, CB_UPDATE_RICH_PREVIEW, CB_SLUGSYNC
     ))
@@ -270,7 +277,7 @@ def _build_application(token: str) -> Application:
         _expired_workflow_action, pattern=rf"^(?:(?:{approval_actions})(?::|$)|{CB_CANCEL}$|.*:w\.[0-9a-f]{{16}}$)"
     ))
 
-    application.add_error_handler(h.error_handler)
+    application.add_error_handler(handler_settings.error_handler)
     return application
 
 

@@ -14,7 +14,6 @@ import handler_posts
 import handler_settings
 import handler_state
 import handler_utils
-import handlers as h
 import storage
 from constants import (
     CB_CHOICE_PUBLISH,
@@ -178,7 +177,7 @@ async def test_enter_body_preserves_user_whitespace(monkeypatch):
     context = FakeContext()
     update = SimpleNamespace(message=FakeMessage("  indented\n\n", user_id=1))
 
-    result = await h.enter_body(update, context)
+    result = await handler_drafts.enter_body(update, context)
 
     assert result == ENTER_BODY
     assert context.user_data[K_BODY_PARTS] == ["  indented\n\n"]
@@ -192,7 +191,7 @@ async def test_enter_updated_body_preserves_user_whitespace():
     context.user_data[K_UPDATE_EDIT] = handler_posts.PostEdit("key", "post", POST_TARGET.fingerprint)
     update = SimpleNamespace(message=FakeMessage("\n# Heading\n", user_id=1))
 
-    result = await h.enter_updated_body(update, context)
+    result = await handler_posts.enter_updated_body(update, context)
 
     assert result == ENTER_PUBLISH_CHOICE_UPDATE
     assert context.user_data[K_UPDATE_EDIT].body == "\n# Heading\n"
@@ -216,7 +215,7 @@ async def test_draft_clear_clears_title_body_and_persistent_resume(monkeypatch):
     )
     update = SimpleNamespace(message=FakeMessage("/clear", user_id=1), callback_query=None)
 
-    result = await h.draft_clear(update, context)
+    result = await handler_drafts.draft_clear(update, context)
 
     assert result == ENTER_TITLE
     assert K_TITLE not in context.user_data
@@ -432,7 +431,7 @@ async def test_post_changed_during_retry_save_is_not_patched(monkeypatch, action
         )
     else:
         await handler_lists.apply_publish_toggle(
-            query, context, 1, "post", {"published_at": "2026-06-27"}, fingerprint=fingerprint,
+            query, context, "post", {"published_at": "2026-06-27"}, fingerprint=fingerprint,
         )
 
     assert api.await_count == 2
@@ -891,6 +890,7 @@ async def test_publish_toggle_retry_reuses_payload_and_refreshes_list(monkeypatc
     ])
     monkeypatch.setattr(handler_lists, "api_call", api_call)
     monkeypatch.setattr(handler_state, "api_call", api_call)
+    monkeypatch.setattr(handler_posts, "api_call", api_call)
     context = FakeContext()
     token = handler_state.token_for_slug(context, "old-post", fingerprint=handler_state.post_fingerprint(post))
     toggle = FakeQuery(data=f"{CB_TOGGLEPUB_PREFIX}unpublish:{token}")

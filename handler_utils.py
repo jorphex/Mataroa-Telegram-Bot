@@ -202,10 +202,7 @@ def safe_truncate_md(s: str, max_len: int) -> str:
         return "…"
     if len(s) <= max_len:
         return s
-    cut = max_len - 1
-    while cut > 0 and s[cut - 1] == "\\":
-        cut -= 1
-    return s[:cut] + "…"
+    return s[: max_len - 1].rstrip("\\") + "…"
 
 
 def get_effective_preview_length(user_id: int) -> int:

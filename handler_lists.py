@@ -19,25 +19,23 @@ from constants import (
     MESSAGES,
     POSTS_CACHE_TTL,
 )
+from handler_posts import submit_post_patch
 from handler_state import (
     gate_callback,
     get_list_state,
     invalidate_posts_cache,
-    prepare_post_patch,
+    resolve_managed_slug,
     resolve_post_action,
-    resolve_token_to_slug,
 )
-from handler_ui import build_list_message, build_manage_post_view, retry_keyboard
+from handler_ui import build_list_message, build_manage_post_view
 from handler_utils import (
     api_call,
     cooldown_ok,
-    definite_write_rejection,
     ensure_allowed,
     ensure_api_key_or_prompt,
     ensure_private,
     get_effective_preview_length,
     http_2xx,
-    is_valid_slug,
     now_date_str,
     payload_ok,
     safe_chat_id,
@@ -166,9 +164,8 @@ async def list_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif suffix == "prev":
             state["page"] = max(1, state.get("page", 1) - 1)
     elif qd.startswith(f"{CB_LIST_PREFIX}manage:"):
-        tok = qd.split(":", 2)[2]
-        slug = resolve_token_to_slug(context, tok, allow_legacy=True) if tok else None
-        if not slug or not is_valid_slug(slug):
+        slug = resolve_managed_slug(context, qd.split(":", 2)[2])
+        if slug is None:
             await query.edit_message_text(MESSAGES["INVALID_OR_STALE_ACTION"])
             return
         post = next((p for p in posts if p.get("slug") == slug), None)
@@ -208,43 +205,21 @@ async def toggle_publish_handler(update: Update, context: ContextTypes.DEFAULT_T
         return
     slug, fingerprint = reference
     payload = {"published_at": now_date_str() if mode == "publish" else None}
-    await apply_publish_toggle(query, context, user_id, slug, payload, fingerprint=fingerprint)
+    await apply_publish_toggle(query, context, slug, payload, fingerprint=fingerprint)
 
 
 async def apply_publish_toggle(
-    query: Any, context: ContextTypes.DEFAULT_TYPE, user_id: int, slug: str, payload: dict, *, fingerprint: str
+    query: Any, context: ContextTypes.DEFAULT_TYPE, slug: str, payload: dict, *, fingerprint: str
 ) -> None:
+    user_id = query.from_user.id
     user = users_data[user_id]
-    chat_id = safe_chat_id(query=query)
-    action = await prepare_post_patch(context, user_id, "togglepub", slug, payload, fingerprint, chat_id=chat_id)
-    if action is None:
-        invalidate_posts_cache(context)
-        await query.edit_message_text(MESSAGES["POST_ACTION_STALE"])
+    if await submit_post_patch(query, context, "togglepub", slug, payload, fingerprint=fingerprint) is None:
         return
-    response, data = await api_call(
-        "PATCH", user.api_key, slug=slug, payload=payload, retry=False
-    )
-    if not (http_2xx(response) or payload_ok(data)):
-        if not definite_write_rejection(response):
-            invalidate_posts_cache(context)
-            await query.edit_message_text(with_status(MESSAGES["PUBLISH_OUTCOME_UNKNOWN"], response))
-        elif response.status_code in (404, 410):
-            invalidate_posts_cache(context)
-            await query.edit_message_text(with_status(MESSAGES["FAILED_TOGGLE_PUBLISH"], response))
-        else:
-            action["rejected"] = True
-            await save_users_data()
-            await query.edit_message_text(
-                with_status(MESSAGES["FAILED_TOGGLE_PUBLISH"], response), reply_markup=retry_keyboard(action)
-            )
-        return
-
-    invalidate_posts_cache(context)
     user.last_action = {}
     with suppress(Exception):
         await save_users_data()
 
-    posts, _ = await fetch_posts_for_user(user_id, context, chat_id=chat_id)
+    posts, _ = await fetch_posts_for_user(user_id, context, chat_id=safe_chat_id(query=query))
     if posts is None:
         with suppress(Exception):
             await query.edit_message_text(MESSAGES["TOGGLED_PUBLISH_STATE"])

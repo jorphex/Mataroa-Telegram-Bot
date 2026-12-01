@@ -15,7 +15,6 @@ from telegram.request import HTTPXRequest
 
 import handler_basic
 import handler_delete
-import handler_lists
 import handler_posts
 import handler_settings
 import handler_state
@@ -539,7 +538,7 @@ async def test_manage_controls_refuse_changed_post_version(telegram_chat, monkey
     current = {**post, "published_at": None} if action == "togglepub" else {**post, "title": "Replacement"}
     api = AsyncMock(return_value=(httpx.Response(200), current))
     record = AsyncMock()
-    monkeypatch.setattr(handler_lists, "api_call", api)
+    monkeypatch.setattr(handler_posts, "api_call", api)
     monkeypatch.setattr(handler_state, "api_call", api)
     monkeypatch.setattr(handler_state, "record_retry_action", record)
     monkeypatch.setattr(handler_delete, "api_call", api)
@@ -1484,7 +1483,7 @@ async def test_undo_reoffers_retry_after_publish_verification_aborts(telegram_ch
         return httpx.Response(200), {**post, "body": "Changed"}
 
     patch_post = AsyncMock()
-    monkeypatch.setattr(handler_lists, "api_call", patch_post)
+    monkeypatch.setattr(handler_posts, "api_call", patch_post)
     monkeypatch.setattr(handler_state, "api_call", check_post)
     tg.edits.side_effect = hold_undo
     replace_file = storage.os.replace
