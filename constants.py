@@ -68,11 +68,10 @@ MESSAGES: Dict[str, str] = {
     "PROMPT_VALID_CONTENT": "Please provide valid content:",
     "ADDED_TO_DRAFT": "✅ Added to draft. Use /preview or /done.",
     "DRAFT_CLEARED": "🧹 Draft cleared.",
-    "DRAFT_SAVED": "✅ Draft saved.",
     "DRAFT_SAVED_AS": "✅ Draft saved: {title}",
     "DRAFTS_HEADER": "📚 Saved drafts ({count}):",
     "DRAFTS_EMPTY": "No saved drafts yet.",
-    "DRAFT_LOADED": "✅ Draft loaded: {title}\nUse /post to continue.",
+    "DRAFT_LOADED": "✅ Draft loaded: {title}",
     "DRAFT_DELETED": "🗑️ Draft deleted: {title}",
     "DRAFT_REPLACE_CONFIRM": "Replace your current draft with '{title}'?",
     "REMOVED_LAST_CHUNK": "↩️ Removed last chunk.",
@@ -105,7 +104,6 @@ MESSAGES: Dict[str, str] = {
     "DELETING_IN": "🗑️ Deleting '{slug}' in {seconds}s...",
     "POST_DELETED": "✅ Post with slug '{slug}' deleted.",
     "FAILED_DELETE_POST_FMT": "❌ Failed to delete '{slug}'.",
-    "FAILED_DELETE_POST_SIMPLE": "❌ Failed to delete post.",
     "UNDO_DELETE_CANCELLED": "❎ Deletion of '{slug}' cancelled.",
     "TOO_LATE_UNDO": "Too late to undo, or no pending deletion.",
 
@@ -145,7 +143,6 @@ MESSAGES: Dict[str, str] = {
     "BUTTON_DELETE": "Delete",
     "BUTTON_UNDO_DELETE": "Undo delete",
     "BUTTON_OPEN": "Open",
-    "BUTTON_SHARE": "Share",
     "BUTTON_PREV": "◀️ Prev",
     "BUTTON_NEXT": "Next ▶️",
     "BUTTON_REFRESH": "Refresh",
@@ -191,10 +188,6 @@ CB_LIST_REFRESH = "list:refresh"
 CB_CONFIRM_DELETE = "confirm_delete"
 CB_UNDO_DELETE_PREFIX = "undodel:"
 CB_RETRY_PREFIX = "retry:"
-CB_RETRY_CREATE = "retry:create"
-CB_RETRY_UPDATE = "retry:update"
-CB_RETRY_DELETE = "retry:delete"
-CB_RETRY_TOGGLEPUB = "retry:togglepub"
 CB_SETTINGS_PREFIX = "settings:"
 CB_SETTINGS_MODE = "settings:mode"
 CB_SETTINGS_PREV_PREFIX = "settings:prev:"
@@ -211,11 +204,7 @@ K_SLUG_SYNC = "slug_sync"
 K_FINAL_SLUG = "final_slug"
 K_PUBLISHED_AT = "published_at"
 K_CURRENT_SLUG = "current_slug"
-K_SLUG = "slug"
-K_CURRENT_TITLE = "current_title"
-K_CURRENT_BODY = "current_body"
 K_SLUG_SUGGESTED = "slug_suggested"
-K_SLUG_SUGGESTED_VALID = "slug_suggested_valid"
 K_POSTS_CACHE = "posts_cache"
 K_SAVE_JOB = "save_job"
 

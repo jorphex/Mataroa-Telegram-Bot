@@ -1,12 +1,14 @@
-# ruff: noqa: F403, F405
-
 from telegram import Update
 from telegram.ext import ContextTypes, ConversationHandler
 
-from constants import *
+from constants import (
+    ENTER_API_KEY,
+    MESSAGES,
+)
 from handler_ui import cancel_keyboard
 from handler_utils import ensure_allowed, schedule_users_data_save, send_or_edit
 from storage import UserData, users_data
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
@@ -42,7 +44,7 @@ async def enter_api_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await ensure_allowed(update, context):
         return
-    await send_or_edit(MESSAGES["HELP_TEXT"], update=update)
+    await send_or_edit(update, MESSAGES["HELP_TEXT"])
 
 
 # Global cancel handler (for messages & inline keyboards)
@@ -54,7 +56,7 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.callback_query.answer()
         except Exception:
             pass
-        await send_or_edit(MESSAGES["OP_CANCELLED"], update=update, query=update.callback_query)
+        await send_or_edit(update, MESSAGES["OP_CANCELLED"])
     else:
         await update.message.reply_text(MESSAGES["OP_CANCELLED"])
     return ConversationHandler.END

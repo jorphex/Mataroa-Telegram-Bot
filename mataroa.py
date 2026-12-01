@@ -19,13 +19,13 @@ from constants import (
     CB_CHOICE_PUBLISH,
     CB_CONFIRM_DELETE,
     CB_DELETE_PREFIX,
-    CB_DRAFT_CLEAR,
-    CB_DRAFT_DONE,
     CB_DRAFT_BACK,
-    CB_DRAFT_OPEN_PREFIX,
+    CB_DRAFT_CLEAR,
     CB_DRAFT_DELETE_PREFIX,
-    CB_DRAFT_REPLACE_PREFIX,
+    CB_DRAFT_DONE,
+    CB_DRAFT_OPEN_PREFIX,
     CB_DRAFT_PREVIEW,
+    CB_DRAFT_REPLACE_PREFIX,
     CB_DRAFT_SAVE,
     CB_DRAFT_UNDO,
     CB_EDIT_PREFIX,
@@ -73,13 +73,7 @@ def main() -> None:
     asyncio.set_event_loop(loop)
     loop.run_until_complete(load_users_data())
 
-    builder = Application.builder().token(token)
-    if hasattr(builder, "post_shutdown"):
-        try:
-            builder = builder.post_shutdown(h.close_http_client)
-        except Exception:
-            pass
-    application = builder.build()
+    application = Application.builder().token(token).post_shutdown(h.close_http_client).build()
 
     conv_start = ConversationHandler(
         entry_points=[CommandHandler("start", h.start)],
@@ -105,13 +99,12 @@ def main() -> None:
                 CommandHandler("done", h.draft_done),
                 CommandHandler("preview", h.draft_preview),
                 CommandHandler("clear", h.draft_clear),
-                CallbackQueryHandler(h.draft_done_cb, pattern=f"^{CB_DRAFT_DONE}$"),
-                CallbackQueryHandler(h.draft_preview_cb, pattern=f"^{CB_DRAFT_PREVIEW}$"),
-                CallbackQueryHandler(h.draft_clear_cb, pattern=f"^{CB_DRAFT_CLEAR}$"),
+                CallbackQueryHandler(h.draft_done, pattern=f"^{CB_DRAFT_DONE}$"),
+                CallbackQueryHandler(h.draft_preview, pattern=f"^{CB_DRAFT_PREVIEW}$"),
+                CallbackQueryHandler(h.draft_clear, pattern=f"^{CB_DRAFT_CLEAR}$"),
                 CallbackQueryHandler(h.draft_save_cb, pattern=f"^{CB_DRAFT_SAVE}$"),
                 CallbackQueryHandler(h.draft_undo_cb, pattern=f"^{CB_DRAFT_UNDO}$"),
                 CallbackQueryHandler(h.template_insert_cb, pattern=f"^{CB_TMPL_PREFIX}"),
-                CallbackQueryHandler(h.cancel, pattern=f"^{CB_CANCEL}$"),
             ],
             ENTER_PUBLISH_CHOICE: [
                 CallbackQueryHandler(

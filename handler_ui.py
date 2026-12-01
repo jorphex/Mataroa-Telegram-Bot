@@ -1,24 +1,52 @@
-# ruff: noqa: F403, F405
-
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 
-from constants import *
-from handler_state import _drafts_map, token_for_slug
+from constants import (
+    CB_CANCEL,
+    CB_CHOICE_DRAFT,
+    CB_CHOICE_PUBLISH,
+    CB_DELETE_PREFIX,
+    CB_DRAFT_CLEAR,
+    CB_DRAFT_DELETE_PREFIX,
+    CB_DRAFT_DONE,
+    CB_DRAFT_OPEN_PREFIX,
+    CB_DRAFT_PREVIEW,
+    CB_DRAFT_SAVE,
+    CB_DRAFT_UNDO,
+    CB_EDIT_PREFIX,
+    CB_LIST_FILTER_PREFIX,
+    CB_LIST_PAGE_PREFIX,
+    CB_LIST_PREFIX,
+    CB_LIST_REFRESH,
+    CB_SLUGSYNC,
+    CB_TMPL_PREFIX,
+    CB_TOGGLEPUB_PREFIX,
+    MAX_BUTTON_TEXT,
+    MAX_PREVIEW_CHARS,
+    MESSAGES,
+    POSTS_PAGE_SIZE,
+)
+from handler_state import retry_callback_data, token_for_slug
 from handler_utils import (
-    clamp_button_text,
     is_valid_absolute_url,
     mdv2,
     safe_truncate_md,
-    safe_truncate_text,
     truncate,
 )
+
 
 def cancel_keyboard() -> InlineKeyboardMarkup:
     """Build a Cancel inline keyboard."""
     return InlineKeyboardMarkup([[InlineKeyboardButton(MESSAGES["BUTTON_CANCEL"], callback_data=CB_CANCEL)]])
+
+
+def retry_keyboard(action: dict[str, Any]) -> InlineKeyboardMarkup:
+    callback_data = retry_callback_data(action["type"], action["retry_id"])
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(MESSAGES["BUTTON_RETRY"], callback_data=callback_data)]]
+    )
 
 
 def drafting_keyboard() -> InlineKeyboardMarkup:
@@ -65,74 +93,42 @@ def publish_choice_keyboard(default_mode: Optional[str] = None) -> InlineKeyboar
     )
 
 
-def preview_submit_keyboard(include_slug_sync: bool = False) -> InlineKeyboardMarkup:
-    """Build keyboard to submit a new post (optionally include slug sync toggle)."""
-    row = [InlineKeyboardButton(MESSAGES["BUTTON_SUBMIT"], callback_data=CB_SUBMIT_POST)]
+def preview_submit_keyboard(
+    submit_callback: str, *, include_slug_sync: bool = False
+) -> InlineKeyboardMarkup:
+    row = [InlineKeyboardButton(MESSAGES["BUTTON_SUBMIT"], callback_data=submit_callback)]
     if include_slug_sync:
         row.append(InlineKeyboardButton(MESSAGES["BUTTON_TOGGLE_SLUGSYNC"], callback_data=CB_SLUGSYNC))
     return InlineKeyboardMarkup([row, [InlineKeyboardButton(MESSAGES["BUTTON_CANCEL"], callback_data=CB_CANCEL)]])
 
 
-def update_preview_submit_keyboard(include_slug_sync: bool = True) -> InlineKeyboardMarkup:
-    """Build keyboard to submit an updated post (optionally include slug sync toggle)."""
-    row1 = [InlineKeyboardButton(MESSAGES["BUTTON_SUBMIT"], callback_data=CB_SUBMIT_UPDATE)]
-    if include_slug_sync:
-        row1.append(InlineKeyboardButton(MESSAGES["BUTTON_TOGGLE_SLUGSYNC"], callback_data=CB_SLUGSYNC))
-    return InlineKeyboardMarkup([row1, [InlineKeyboardButton(MESSAGES["BUTTON_CANCEL"], callback_data=CB_CANCEL)]])
-def render_create_preview(title: str, body: str, published_at: Optional[str]) -> str:
-    """Render MarkdownV2 preview for new post creation under MAX_PREVIEW_CHARS cap."""
+def _escape_preview_text(text: str) -> str:
+    # Escaping only adds characters, so this prefix contains any possible cutoff.
+    return mdv2((text or "")[: MAX_PREVIEW_CHARS + 1])
+
+
+def render_create_preview(
+    title: str, body: str, published_at: Optional[str], *, markdown: bool
+) -> str:
     status = "Draft" if published_at is None else "Published"
-    title_s = mdv2(title)
-    body_s = mdv2(body)
-    header_pre = "*Preview Post:*\n\n" + "*Title:*\n"
-    header_post = "\n\n*Body:*\n"
-    footer = "\n\n*Status:*\n" + mdv2(status)
-
-    # First try to fit body; if overflow, shrink title; ensure total under MAX_PREVIEW_CHARS
-    body_allowed = MAX_PREVIEW_CHARS - len(header_pre + title_s + header_post + body_s + footer)
-    if body_allowed < 0:
-        # Try shrinking title first (set body to zero for budget calc)
-        title_allowed = MAX_PREVIEW_CHARS - len(header_pre + header_post + footer)
-        title_allowed = max(0, title_allowed)
-        if len(title_s) > title_allowed:
-            title_s = safe_truncate_md(title_s, title_allowed)
-        # Recompute body allowance after title truncation
-        body_allowed = MAX_PREVIEW_CHARS - len(header_pre + title_s + header_post + footer)
-        body_allowed = max(0, body_allowed)
-        body_s = safe_truncate_md(body_s, body_allowed)
+    if markdown:
+        title, body = _escape_preview_text(title), _escape_preview_text(body)
+        heading = "*Preview Post:*\n\n*Title:*\n"
+        body_heading = "\n\n*Body:*\n"
+        footer = f"\n\n*Status:*\n{status}"
     else:
-        # Ensure body within allowed maximum
-        max_body = MAX_PREVIEW_CHARS - len(header_pre + title_s + header_post + footer)
-        if max_body < len(body_s):
-            body_s = safe_truncate_md(body_s, max(0, max_body))
+        title, body = title or "", body or ""
+        heading = "Preview Post:\n\nTitle:\n"
+        body_heading = "\n\nBody:\n"
+        footer = f"\n\nStatus:\n{status}"
 
-    return header_pre + title_s + header_post + body_s + footer
-
-
-def render_create_preview_plain(title: str, body: str, published_at: Optional[str]) -> str:
-    """Render plain-text preview for new post creation under MAX_PREVIEW_CHARS cap."""
-    status = "Draft" if published_at is None else "Published"
-    title_s = title or ""
-    body_s = body or ""
-    header_pre = "Preview Post:\n\nTitle:\n"
-    header_post = "\n\nBody:\n"
-    footer = "\n\nStatus:\n" + status
-
-    body_allowed = MAX_PREVIEW_CHARS - len(header_pre + title_s + header_post + body_s + footer)
-    if body_allowed < 0:
-        title_allowed = MAX_PREVIEW_CHARS - len(header_pre + header_post + footer)
-        title_allowed = max(0, title_allowed)
-        if len(title_s) > title_allowed:
-            title_s = safe_truncate_text(title_s, title_allowed)
-        body_allowed = MAX_PREVIEW_CHARS - len(header_pre + title_s + header_post + footer)
-        body_allowed = max(0, body_allowed)
-        body_s = safe_truncate_text(body_s, body_allowed)
-    else:
-        max_body = MAX_PREVIEW_CHARS - len(header_pre + title_s + header_post + footer)
-        if max_body < len(body_s):
-            body_s = safe_truncate_text(body_s, max(0, max_body))
-
-    return header_pre + title_s + header_post + body_s + footer
+    budget = MAX_PREVIEW_CHARS - len(heading) - len(body_heading) - len(footer)
+    if len(title) + len(body) > budget:
+        trim = safe_truncate_md if markdown else truncate
+        if len(title) > max(0, budget):
+            title = trim(title, budget)
+        body = trim(body, budget - len(title))
+    return f"{heading}{title}{body_heading}{body}{footer}"
 
 
 def render_update_preview(
@@ -142,124 +138,60 @@ def render_update_preview(
     current_slug: str,
     suggested: str,
     slug_sync: bool,
+    *,
+    markdown: bool,
 ) -> str:
-    """Render MarkdownV2 preview for post update, including slug change indication."""
     status = "Draft" if published_at is None else "Published"
-    title_s = mdv2(title)
-    body_s = mdv2(body)
-    slug_line = mdv2(current_slug)
-    if current_slug != suggested:
-        slug_line = f"{mdv2(current_slug)} → {mdv2(suggested)}"
     sync_state = "sync ON" if slug_sync else "sync OFF"
+    if markdown:
+        title, body = _escape_preview_text(title), _escape_preview_text(body)
+        slug_line = _escape_preview_text(current_slug)
+        if current_slug != suggested:
+            slug_line += f" → {_escape_preview_text(suggested)}"
+        heading = "*Preview Updated Post:*\n\n*Title:*\n"
+        body_heading = "\n\n*Body:*\n"
+        slug_heading = "\n\n*Slug:*\n"
+        footer = f" \\({sync_state}\\)\n\n*Status:*\n{status}"
+    else:
+        title, body = title or "", body or ""
+        slug_line = (current_slug or "") if current_slug == suggested else f"{current_slug} -> {suggested}"
+        heading = "Preview Updated Post:\n\nTitle:\n"
+        body_heading = "\n\nBody:\n"
+        slug_heading = "\n\nSlug:\n"
+        footer = f" ({sync_state})\n\nStatus:\n{status}"
 
-    header_pre = "*Preview Updated Post:*\n\n" + "*Title:*\n"
-    header_post = "\n\n*Body:*\n"
-    tail_pre = "\n\n*Slug:*\n"
-    tail_mid = f" \\({mdv2(sync_state)}\\)"
-    tail_post = "\n\n*Status:*\n" + mdv2(status)
-
-    # Attempt to fit content under MAX_PREVIEW_CHARS; shrink body first, then title, then slug line
-    total_len = len(
-        header_pre + title_s + header_post + body_s + tail_pre + slug_line + tail_mid + tail_post
-    )
-    if total_len > MAX_PREVIEW_CHARS:
-        # 1) Shrink body
-        body_allowed = MAX_PREVIEW_CHARS - len(
-            header_pre + title_s + header_post + tail_pre + slug_line + tail_mid + tail_post
-        )
-        if body_allowed < 0:
-            body_s = ""
-        else:
-            body_s = safe_truncate_md(body_s, body_allowed)
-        # 2) Re-evaluate; shrink title if needed
-        total_len = len(
-            header_pre + title_s + header_post + body_s + tail_pre + slug_line + tail_mid + tail_post
-        )
-        if total_len > MAX_PREVIEW_CHARS:
-            title_allowed = MAX_PREVIEW_CHARS - len(
-                header_pre + header_post + body_s + tail_pre + slug_line + tail_mid + tail_post
-            )
-            title_allowed = max(0, title_allowed)
-            if len(title_s) > title_allowed:
-                title_s = safe_truncate_md(title_s, title_allowed)
-        # 3) Re-evaluate; shrink slug line if still needed
-        total_len = len(
-            header_pre + title_s + header_post + body_s + tail_pre + slug_line + tail_mid + tail_post
-        )
-        if total_len > MAX_PREVIEW_CHARS:
-            slug_allowed = MAX_PREVIEW_CHARS - len(
-                header_pre + title_s + header_post + body_s + tail_pre + tail_mid + tail_post
-            )
-            slug_allowed = max(0, slug_allowed)
-            if len(slug_line) > slug_allowed:
-                slug_line = safe_truncate_md(slug_line, slug_allowed)
-
-    return header_pre + title_s + header_post + body_s + tail_pre + slug_line + tail_mid + tail_post
+    budget = (MAX_PREVIEW_CHARS - len(heading) - len(body_heading) - len(slug_heading) - len(footer))
+    excess = len(body) + len(title) + len(slug_line) - budget
+    if excess > 0:
+        trim = safe_truncate_md if markdown else truncate
+        # Keep slug information ahead of title and body when space runs out.
+        parts = [body, title, slug_line]
+        for index, part in enumerate(parts):
+            trimmed = trim(part, len(part) - excess)
+            parts[index] = trimmed
+            excess -= len(part) - len(trimmed)
+            if excess <= 0:
+                break
+        body, title, slug_line = parts
+    return f"{heading}{title}{body_heading}{body}{slug_heading}{slug_line}{footer}"
 
 
-def render_update_preview_plain(
-    title: str,
-    body: str,
-    published_at: Optional[str],
-    current_slug: str,
-    suggested: str,
-    slug_sync: bool,
-) -> str:
-    """Render plain-text preview for post update, including slug change indication."""
-    status = "Draft" if published_at is None else "Published"
-    title_s = title or ""
-    body_s = body or ""
-    slug_line = current_slug or ""
-    if current_slug != suggested:
-        slug_line = f"{current_slug} -> {suggested}"
-    sync_state = "sync ON" if slug_sync else "sync OFF"
-
-    header_pre = "Preview Updated Post:\n\nTitle:\n"
-    header_post = "\n\nBody:\n"
-    tail_pre = "\n\nSlug:\n"
-    tail_mid = f" ({sync_state})"
-    tail_post = "\n\nStatus:\n" + status
-
-    total_len = len(
-        header_pre + title_s + header_post + body_s + tail_pre + slug_line + tail_mid + tail_post
-    )
-    if total_len > MAX_PREVIEW_CHARS:
-        body_allowed = MAX_PREVIEW_CHARS - len(
-            header_pre + title_s + header_post + tail_pre + slug_line + tail_mid + tail_post
-        )
-        if body_allowed < 0:
-            body_s = ""
-        else:
-            body_s = safe_truncate_text(body_s, body_allowed)
-        total_len = len(
-            header_pre + title_s + header_post + body_s + tail_pre + slug_line + tail_mid + tail_post
-        )
-        if total_len > MAX_PREVIEW_CHARS:
-            title_allowed = MAX_PREVIEW_CHARS - len(
-                header_pre + header_post + body_s + tail_pre + slug_line + tail_mid + tail_post
-            )
-            title_allowed = max(0, title_allowed)
-            if len(title_s) > title_allowed:
-                title_s = safe_truncate_text(title_s, title_allowed)
-        total_len = len(
-            header_pre + title_s + header_post + body_s + tail_pre + slug_line + tail_mid + tail_post
-        )
-        if total_len > MAX_PREVIEW_CHARS:
-            slug_allowed = MAX_PREVIEW_CHARS - len(
-                header_pre + title_s + header_post + body_s + tail_pre + tail_mid + tail_post
-            )
-            slug_allowed = max(0, slug_allowed)
-            if len(slug_line) > slug_allowed:
-                slug_line = safe_truncate_text(slug_line, slug_allowed)
-
-    return header_pre + title_s + header_post + body_s + tail_pre + slug_line + tail_mid + tail_post
-def open_url_button(url: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(MESSAGES["BUTTON_OPEN"], url=url)
+def _post_action_row(token: str) -> List[InlineKeyboardButton]:
+    return [
+        InlineKeyboardButton(MESSAGES["BUTTON_EDIT"], callback_data=f"{CB_EDIT_PREFIX}{token}"),
+        InlineKeyboardButton(MESSAGES["BUTTON_DELETE"], callback_data=f"{CB_DELETE_PREFIX}{token}"),
+    ]
 
 
-def share_url_button(url: str) -> InlineKeyboardButton:
-    # Telegram doesn't support copy-to-clipboard; using URL open for share
-    return InlineKeyboardButton(MESSAGES["BUTTON_SHARE"], url=url)
+def post_result_keyboard(
+    slug: Optional[str], url: Optional[str], context: ContextTypes.DEFAULT_TYPE
+) -> Optional[InlineKeyboardMarkup]:
+    rows = [_post_action_row(token_for_slug(context, slug))] if slug else []
+    if url and is_valid_absolute_url(url):
+        rows.append([InlineKeyboardButton(MESSAGES["BUTTON_OPEN"], url=url)])
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
 def list_nav_keyboard(
     filter_mode: str, page: int, total_pages: int
 ) -> List[List[InlineKeyboardButton]]:
@@ -295,23 +227,13 @@ def list_nav_keyboard(
     return btns
 
 
-def build_post_row_buttons(post: dict, context: ContextTypes.DEFAULT_TYPE, user_id: int) -> List[List[InlineKeyboardButton]]:
-    """Build per-post single 'Manage • <title>' button for list view using tokenized callback data."""
-    slug = post.get("slug", "")
-    title = post.get("title", "No Title")
-    label = clamp_button_text(f"Manage • {title}")
-    token = token_for_slug(context, user_id, slug) if slug else ""
-    return [[InlineKeyboardButton(label, callback_data=f"{CB_LIST_PREFIX}manage:{token}")]]
-
-
 def build_list_message(
     posts: List[dict],
     filter_mode: str,
     page: int,
     query: Optional[str],
     preview_length: int,
-    context: Optional[ContextTypes.DEFAULT_TYPE] = None,
-    user_id: Optional[int] = None,
+    context: ContextTypes.DEFAULT_TYPE,
 ) -> Tuple[str, InlineKeyboardMarkup, int]:
     """Build list text (MarkdownV2) and keyboard; returns (message, keyboard, page_used)."""
     # Filter
@@ -336,6 +258,7 @@ def build_list_message(
 
     header = mdv2(MESSAGES["LIST_HEADER"].format(total=total))
     lines: List[str] = [header, mdv2(f"Page {page_clamped}/{total_pages}")]
+    rows: List[List[InlineKeyboardButton]] = []
     for p in page_posts:
         title = p.get("title", "No Title")
         slug = p.get("slug", "")
@@ -346,17 +269,12 @@ def build_list_message(
         slug_md = mdv2(slug)
         preview_md = mdv2(preview_raw)
         lines.append(f"\n{status} *{title_md}*\n{slug_md}\n{preview_md}")
+        label = truncate(f"Manage • {title}", MAX_BUTTON_TEXT)
+        token = token_for_slug(context, slug) if slug else ""
+        rows.append([InlineKeyboardButton(label, callback_data=f"{CB_LIST_PREFIX}manage:{token}")])
     if not page_posts:
         lines.append(f"\n{mdv2(MESSAGES['LIST_NO_MATCH'])}")
 
-    # Build keyboard with per post manage buttons and nav
-    rows: List[List[InlineKeyboardButton]] = []
-    for p in page_posts:
-        if context is not None and user_id is not None:
-            rows += build_post_row_buttons(p, context, user_id)
-        else:
-            # Fallback (should not happen): disable manage if no context/user
-            pass
     rows += list_nav_keyboard(filter_mode, page_clamped, total_pages)
 
     return "\n".join(lines), InlineKeyboardMarkup(rows), page_clamped
@@ -366,7 +284,6 @@ def build_manage_post_view(
     post: dict,
     slug: str,
     context: ContextTypes.DEFAULT_TYPE,
-    user_id: int,
 ) -> Tuple[str, InlineKeyboardMarkup]:
     """Build the manage-post message and controls for a single post."""
     title = post.get("title", "No Title")
@@ -379,19 +296,14 @@ def build_manage_post_view(
         f"*Slug:*\n{mdv2(slug)}\n\n"
         f"*Status:*\n{mdv2(status)}"
     )
-    token = token_for_slug(context, user_id, slug)
-    rows: List[List[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(MESSAGES["BUTTON_EDIT"], callback_data=f"{CB_EDIT_PREFIX}{token}"),
-            InlineKeyboardButton(MESSAGES["BUTTON_DELETE"], callback_data=f"{CB_DELETE_PREFIX}{token}"),
-        ]
-    ]
+    token = token_for_slug(context, slug)
+    rows = [_post_action_row(token)]
     toggle_label = MESSAGES["BUTTON_UNPUBLISH"] if is_pub else MESSAGES["BUTTON_PUBLISH"]
     actions = [
         InlineKeyboardButton(toggle_label, callback_data=f"{CB_TOGGLEPUB_PREFIX}{token}")
     ]
     if is_valid_absolute_url(url):
-        actions.append(open_url_button(url))
+        actions.append(InlineKeyboardButton(MESSAGES["BUTTON_OPEN"], url=url))
     rows.append(actions)
     rows.append(
         [
@@ -401,8 +313,9 @@ def build_manage_post_view(
         ]
     )
     return text, InlineKeyboardMarkup(rows)
-def build_drafts_message(user_id: int) -> Tuple[str, InlineKeyboardMarkup]:
-    drafts = _drafts_map(user_id)
+
+
+def build_drafts_message(drafts: dict[str, dict[str, Any]]) -> Tuple[str, InlineKeyboardMarkup]:
     if not drafts:
         return MESSAGES["DRAFTS_EMPTY"], InlineKeyboardMarkup([])
     ordered = sorted(drafts.items(), key=lambda item: item[1].get("updated_ts", 0.0), reverse=True)
@@ -412,7 +325,7 @@ def build_drafts_message(user_id: int) -> Tuple[str, InlineKeyboardMarkup]:
         title = dval.get("title", "Untitled draft")
         updated = dval.get("updated_at", "")
         lines.append(f"{idx}. {title} ({updated})" if updated else f"{idx}. {title}")
-        open_label = clamp_button_text(f"{MESSAGES['BUTTON_DRAFT_OPEN']} • {title}")
+        open_label = truncate(f"{MESSAGES['BUTTON_DRAFT_OPEN']} • {title}", MAX_BUTTON_TEXT)
         rows.append(
             [
                 InlineKeyboardButton(open_label, callback_data=f"{CB_DRAFT_OPEN_PREFIX}{did}"),

@@ -60,7 +60,15 @@ def _string_dict(value: Any) -> Dict[str, Any]:
 
 
 def _valid_publish_mode(value: Any) -> str:
-    return value if value in {"draft", "publish"} else "draft"
+    return value if value in ("draft", "publish") else "draft"
+
+
+def trim_saved_drafts(drafts: Dict[str, Dict[str, Any]]) -> None:
+    excess = len(drafts) - DRAFTS_MAX
+    if DRAFTS_MAX and excess > 0:
+        oldest_first = sorted(drafts, key=lambda draft_id: drafts[draft_id]["updated_ts"])
+        for draft_id in oldest_first[:excess]:
+            del drafts[draft_id]
 
 
 def _get_users_data_lock() -> asyncio.Lock:
@@ -137,7 +145,6 @@ def enforce_config_permissions() -> None:
 # ---------- Async File I/O Helpers ----------
 async def load_users_data() -> None:
     """Load users.json into memory; tolerate empty/malformed files and warn on parse errors."""
-    global users_data
     await ensure_config_dir()
     if os.path.exists(USERS_JSON_PATH):
         try:
@@ -158,9 +165,9 @@ async def load_users_data() -> None:
             return
         # Support both legacy and structured format
         if isinstance(json_data, dict) and "users" in json_data:
-            users_json = json_data.get("users", {})
+            users_json = _string_dict(json_data["users"])
         else:
-            users_json = json_data if isinstance(json_data, dict) else {}
+            users_json = _string_dict(json_data)
 
         parsed: Dict[int, UserData] = {}
         for k, v in users_json.items():
@@ -171,46 +178,28 @@ async def load_users_data() -> None:
             if isinstance(v, str):
                 parsed[uid] = UserData(api_key=v)
             elif isinstance(v, dict):
-                settings = v.get("settings") if isinstance(v.get("settings"), dict) else {}
+                settings = _string_dict(v.get("settings"))
                 preview_len = settings.get("preview_length", DEFAULT_PREVIEW_LENGTH)
                 if not isinstance(preview_len, int) or preview_len not in ALLOWED_PREVIEW_LENGTHS:
                     preview_len = DEFAULT_PREVIEW_LENGTH
                 preview_fmt = settings.get("preview_format", "markdown")
                 if not isinstance(preview_fmt, str) or preview_fmt not in ALLOWED_PREVIEW_FORMATS:
                     preview_fmt = "markdown"
-                raw_drafts = v.get("drafts") if isinstance(v.get("drafts"), dict) else {}
+                raw_drafts = _string_dict(v.get("drafts"))
                 drafts: Dict[str, Dict[str, Any]] = {}
-                if isinstance(raw_drafts, dict):
-                    for did, dval in raw_drafts.items():
-                        if not isinstance(did, str) or not isinstance(dval, dict):
-                            continue
-                        title = dval.get("title")
-                        parts = dval.get("parts")
-                        updated_at = dval.get("updated_at")
-                        updated_ts = dval.get("updated_ts")
-                        if not isinstance(title, str):
-                            title = ""
-                        if not isinstance(parts, list):
-                            parts = []
-                        else:
-                            parts = [str(p) for p in parts]
-                        if not isinstance(updated_at, str):
-                            updated_at = ""
-                        if not isinstance(updated_ts, (int, float)):
-                            updated_ts = 0.0
-                        drafts[did] = {
-                            "title": title,
-                            "parts": parts,
-                            "updated_at": updated_at,
-                            "updated_ts": float(updated_ts),
-                        }
-                if DRAFTS_MAX and len(drafts) > DRAFTS_MAX:
-                    ordered = sorted(
-                        drafts.items(), key=lambda item: item[1].get("updated_ts", 0.0)
-                    )
-                    while len(ordered) > DRAFTS_MAX:
-                        did, _ = ordered.pop(0)
-                        drafts.pop(did, None)
+                for did, dval in raw_drafts.items():
+                    if not isinstance(dval, dict):
+                        continue
+                    title = dval.get("title")
+                    updated_at = dval.get("updated_at")
+                    updated_ts = dval.get("updated_ts")
+                    drafts[did] = {
+                        "title": title if isinstance(title, str) else "",
+                        "parts": _string_list(dval.get("parts")),
+                        "updated_at": updated_at if isinstance(updated_at, str) else "",
+                        "updated_ts": float(updated_ts) if isinstance(updated_ts, (int, float)) else 0.0,
+                    }
+                trim_saved_drafts(drafts)
                 parsed[uid] = UserData(
                     api_key=str(v.get("api_key", "")),
                     title=str(v.get("title", "")),
@@ -224,16 +213,10 @@ async def load_users_data() -> None:
                     undo_stack=_string_list(v.get("undo_stack")),
                     last_action=_string_dict(v.get("last_action")),
                     settings={
-                        "default_publish_mode": _valid_publish_mode(
-                            settings.get("default_publish_mode", "draft")
-                        )
-                        if isinstance(settings, dict)
-                        else "draft",
+                        "default_publish_mode": _valid_publish_mode(settings.get("default_publish_mode")),
                         "preview_length": preview_len,
                         "preview_format": preview_fmt,
-                        "confirm_before_delete": bool(settings.get("confirm_before_delete", True))
-                        if isinstance(settings, dict)
-                        else True,
+                        "confirm_before_delete": bool(settings.get("confirm_before_delete", True)),
                     },
                 )
             else:

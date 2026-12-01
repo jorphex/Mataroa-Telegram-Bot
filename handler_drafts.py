@@ -1,29 +1,39 @@
-# ruff: noqa: F403, F405
-
 from typing import Any, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import CallbackQueryLimit
 from telegram.ext import ContextTypes, ConversationHandler
 
-from constants import *
-from handler_ui import (
-    build_drafts_message,
-    cancel_keyboard,
-    drafting_keyboard,
-    publish_choice_keyboard,
-    render_create_preview,
-    render_create_preview_plain,
+from constants import (
+    CB_DRAFT_BACK,
+    CB_DRAFT_DELETE_PREFIX,
+    CB_DRAFT_OPEN_PREFIX,
+    CB_DRAFT_REPLACE_PREFIX,
+    ENTER_BODY,
+    ENTER_PUBLISH_CHOICE,
+    ENTER_TITLE,
+    K_BODY,
+    K_TITLE,
+    K_UNDO_STACK,
+    MESSAGES,
+    TEMPLATES,
 )
 from handler_state import (
     _active_draft_data,
     _clear_active_draft,
-    _drafts_map,
     _has_active_draft,
     _save_draft_snapshot,
     _set_active_draft,
     gate_callback,
     get_draft_parts,
     set_draft_parts,
+)
+from handler_ui import (
+    build_drafts_message,
+    cancel_keyboard,
+    drafting_keyboard,
+    publish_choice_keyboard,
+    render_create_preview,
 )
 from handler_utils import (
     ensure_allowed,
@@ -32,9 +42,10 @@ from handler_utils import (
     extract_message_text,
     get_preview_format,
     schedule_users_data_save,
-    stale_action_text,
+    truncate,
 )
 from storage import users_data
+
 
 async def post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await ensure_allowed(update, context):
@@ -45,14 +56,17 @@ async def post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_id:
         return ConversationHandler.END
 
-    # Resume last draft if exists
-    u = users_data[user_id]
-    set_draft_parts(context, list(u.draft_parts) if u.draft_parts else [])
-    context.user_data[K_UNDO_STACK] = list(u.undo_stack) if u.undo_stack else []
-    if u.draft_title:
-        context.user_data[K_TITLE] = u.draft_title
+    return await _resume_draft(update, context, user_id)
+
+
+async def _resume_draft(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int):
+    user = users_data[user_id]
+    set_draft_parts(context, user.draft_parts)
+    context.user_data[K_UNDO_STACK] = list(user.undo_stack)
+    if user.draft_title:
+        context.user_data[K_TITLE] = user.draft_title
         await update.message.reply_text(
-            MESSAGES["RESUME_DRAFT"].format(title=u.draft_title),
+            MESSAGES["RESUME_DRAFT"].format(title=user.draft_title),
             reply_markup=drafting_keyboard(),
         )
         return ENTER_BODY
@@ -62,7 +76,6 @@ async def post(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def new_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Fast path: /new Title | Body
     if not await ensure_allowed(update, context):
         return ConversationHandler.END
     if not await ensure_private(update, context):
@@ -71,44 +84,28 @@ async def new_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_id:
         return ConversationHandler.END
 
-    text = update.message.text or ""
-    parts = text.split(" ", 1)
-    arg = parts[1] if len(parts) > 1 else ""
-    title = ""
-    body = ""
-    if "|" in arg:
-        t, b = arg.split("|", 1)
-        title = t.strip()
-        body = b.strip()
-    else:
-        title = arg.strip()
-    if title:
-        context.user_data[K_TITLE] = title
-        users_data[user_id].draft_title = title
+    _, _, args = (update.message.text or "").partition(" ")
+    title, _, body = args.partition("|")
+    title, body = title.strip(), body.strip()
+    if not title:
+        return await _resume_draft(update, context, user_id)
+
+    user = users_data[user_id]
+    if body:
+        _set_active_draft(user_id, context, title, [body])
+        context.user_data[K_BODY] = body
         await schedule_users_data_save(context)
-        if body:
-            # Direct to publish choice
-            set_draft_parts(context, [body])
-            context.user_data[K_UNDO_STACK] = [body]
-            context.user_data[K_BODY] = body
-            users_data[user_id].draft_parts = [body]
-            users_data[user_id].undo_stack = [body]
-            await schedule_users_data_save(context)
-            default_mode = users_data[user_id].settings.get("default_publish_mode", "draft")
-            await update.message.reply_text(
-                MESSAGES["CHOOSE_PUBLICATION_OPTION"],
-                reply_markup=publish_choice_keyboard(default_mode=default_mode),
-            )
-            return ENTER_PUBLISH_CHOICE
-        else:
-            await update.message.reply_text(
-                MESSAGES["NOW_SEND_BODY"],
-                reply_markup=drafting_keyboard(),
-            )
-            return ENTER_BODY
-    else:
-        # Fallback to normal /post flow
-        return await post(update, context)
+        await update.message.reply_text(
+            MESSAGES["CHOOSE_PUBLICATION_OPTION"],
+            reply_markup=publish_choice_keyboard(default_mode=user.settings.get("default_publish_mode", "draft")),
+        )
+        return ENTER_PUBLISH_CHOICE
+
+    context.user_data[K_TITLE] = title
+    user.draft_title = title
+    await schedule_users_data_save(context)
+    await update.message.reply_text(MESSAGES["NOW_SEND_BODY"], reply_markup=drafting_keyboard())
+    return ENTER_BODY
 
 
 async def enter_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -137,90 +134,54 @@ async def enter_body(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text.strip():
         await update.message.reply_text(MESSAGES["PROMPT_VALID_CONTENT"], reply_markup=drafting_keyboard())
         return ENTER_BODY
-    parts = get_draft_parts(context)
-    parts.append(text)
-    set_draft_parts(context, parts)
-    # Maintain undo stack
-    undo_stack = context.user_data.get(K_UNDO_STACK, [])
-    undo_stack.append(text)
-    context.user_data[K_UNDO_STACK] = undo_stack
-
-    # Persist draft to users_data for resume
-    u = users_data[update.message.from_user.id]
-    u.draft_parts = list(parts)
-    u.undo_stack = list(undo_stack)
-    await schedule_users_data_save(context)
-
+    await _append_draft_part(context, update.message.from_user.id, text)
     await update.message.reply_text(MESSAGES["ADDED_TO_DRAFT"], reply_markup=drafting_keyboard())
     return ENTER_BODY
+
+
+async def _append_draft_part(context: ContextTypes.DEFAULT_TYPE, user_id: int, text: str) -> None:
+    parts = get_draft_parts(context)
+    parts.append(text)
+    undo_stack = context.user_data.setdefault(K_UNDO_STACK, [])
+    undo_stack.append(text)
+    user = users_data[user_id]
+    user.draft_parts = list(parts)
+    user.undo_stack = list(undo_stack)
+    await schedule_users_data_save(context)
 
 
 async def draft_preview(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await ensure_allowed(update, context):
         return ENTER_BODY
-    parts = get_draft_parts(context)
-    title = context.user_data.get(K_TITLE, "(no title)")
-    body = "\n".join(parts)
-    user_id = update.message.from_user.id
-    fmt = get_preview_format(user_id)
-    preview = (
-        render_create_preview_plain(title, body, None)
-        if fmt == "plain"
-        else render_create_preview(title, body, None)
-    )
-    parse_mode = "MarkdownV2" if fmt == "markdown" else None
-    await update.message.reply_text(
-        preview, parse_mode=parse_mode, reply_markup=drafting_keyboard()
-    )
-    return ENTER_BODY
-
-
-async def draft_preview_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not await ensure_allowed(update, context):
+    if query and (not await ensure_private(update, context) or not await gate_callback(query, context)):
         return ENTER_BODY
-    if not await ensure_private(update, context):
-        return ENTER_BODY
-    if not await gate_callback(query, context):
-        return ENTER_BODY
-    parts = get_draft_parts(context)
-    title = context.user_data.get(K_TITLE, "(no title)")
-    body = "\n".join(parts)
-    user_id = query.from_user.id
-    fmt = get_preview_format(user_id)
-    preview = (
-        render_create_preview_plain(title, body, None)
-        if fmt == "plain"
-        else render_create_preview(title, body, None)
+
+    source = query or update.message
+    markdown = get_preview_format(source.from_user.id) == "markdown"
+    preview = render_create_preview(
+        context.user_data.get(K_TITLE, "(no title)"),
+        "\n".join(get_draft_parts(context)),
+        None,
+        markdown=markdown,
     )
-    parse_mode = "MarkdownV2" if fmt == "markdown" else None
-    await query.edit_message_text(preview, parse_mode=parse_mode, reply_markup=drafting_keyboard())
+    respond = query.edit_message_text if query else update.message.reply_text
+    await respond(preview, parse_mode="MarkdownV2" if markdown else None, reply_markup=drafting_keyboard())
     return ENTER_BODY
 
 
 async def draft_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await ensure_allowed(update, context):
         return ENTER_BODY
-    _clear_active_draft(update.message.from_user.id, context)
-    await schedule_users_data_save(context)
-    await update.message.reply_text(
-        f"{MESSAGES['DRAFT_CLEARED']}\n\n{MESSAGES['ENTER_TITLE_PROMPT']}",
-        reply_markup=cancel_keyboard(),
-    )
-    return ENTER_TITLE
-
-
-async def draft_clear_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not await ensure_allowed(update, context):
+    if query and (not await ensure_private(update, context) or not await gate_callback(query, context)):
         return ENTER_BODY
-    if not await ensure_private(update, context):
-        return ENTER_BODY
-    if not await gate_callback(query, context):
-        return ENTER_BODY
-    _clear_active_draft(query.from_user.id, context)
+
+    source = query or update.message
+    _clear_active_draft(source.from_user.id, context)
     await schedule_users_data_save(context)
-    await query.edit_message_text(
+    respond = query.edit_message_text if query else update.message.reply_text
+    await respond(
         f"{MESSAGES['DRAFT_CLEARED']}\n\n{MESSAGES['ENTER_TITLE_PROMPT']}",
         reply_markup=cancel_keyboard(),
     )
@@ -241,8 +202,6 @@ async def draft_undo_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = get_draft_parts(context)
         if parts and parts[-1] == last:
             parts.pop()
-        context.user_data[K_UNDO_STACK] = undo_stack
-        set_draft_parts(context, parts)
         u = users_data[query.from_user.id]
         u.draft_parts = list(parts)
         u.undo_stack = list(undo_stack)
@@ -255,12 +214,10 @@ async def draft_undo_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _save_current_draft(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> Optional[str]:
     title, parts = _active_draft_data(user_id, context)
-    draft_id = _save_draft_snapshot(user_id, title, parts)
-    if not draft_id:
-        return None
-    await schedule_users_data_save(context)
-    return _drafts_map(user_id).get(draft_id, {}).get("title") or _draft_title_for_save(title, parts)
-
+    saved_title = _save_draft_snapshot(user_id, title, parts)
+    if saved_title is not None:
+        await schedule_users_data_save(context)
+    return saved_title
 
 async def draft_save_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -304,12 +261,12 @@ async def drafts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = await ensure_api_key_or_prompt(update, context)
     if not user_id:
         return
-    text, markup = build_drafts_message(user_id)
+    text, markup = build_drafts_message(users_data[user_id].drafts)
     await update.message.reply_text(text, reply_markup=markup)
 
 
-async def _render_drafts_list(query: Any, user_id: int) -> None:
-    text, markup = build_drafts_message(user_id)
+async def _render_drafts_list(query: Any, drafts: dict[str, dict[str, Any]]) -> None:
+    text, markup = build_drafts_message(drafts)
     try:
         await query.edit_message_text(text, reply_markup=markup)
     except Exception:
@@ -328,51 +285,37 @@ async def drafts_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user_id:
         return
     data = query.data or ""
-    drafts = _drafts_map(user_id)
-    if data.startswith(CB_DRAFT_OPEN_PREFIX):
-        draft_id = data[len(CB_DRAFT_OPEN_PREFIX):]
-        dval = drafts.get(draft_id)
-        if not dval:
-            await query.edit_message_text(stale_action_text())
+    drafts = users_data[user_id].drafts
+    if data.startswith((CB_DRAFT_OPEN_PREFIX, CB_DRAFT_REPLACE_PREFIX)):
+        draft_id = data.split(":", 2)[2]
+        draft = drafts.get(draft_id)
+        if not draft:
+            await query.edit_message_text(MESSAGES["INVALID_OR_STALE_ACTION"])
             return
-        title, parts = _active_draft_data(user_id, context)
-        if _has_active_draft(title, parts):
+        if data.startswith(CB_DRAFT_OPEN_PREFIX) and _has_active_draft(*_active_draft_data(user_id, context)):
             keyboard = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            MESSAGES["BUTTON_DRAFT_REPLACE"],
-                            callback_data=f"{CB_DRAFT_REPLACE_PREFIX}{draft_id}",
-                        ),
-                        InlineKeyboardButton(MESSAGES["BUTTON_CANCEL"], callback_data=CB_DRAFT_BACK),
-                    ]
-                ]
+                [[
+                    InlineKeyboardButton(
+                        MESSAGES["BUTTON_DRAFT_REPLACE"],
+                        callback_data=f"{CB_DRAFT_REPLACE_PREFIX}{draft_id}",
+                    ),
+                    InlineKeyboardButton(MESSAGES["BUTTON_CANCEL"], callback_data=CB_DRAFT_BACK),
+                ]]
             )
             await query.edit_message_text(
-                MESSAGES["DRAFT_REPLACE_CONFIRM"].format(title=dval.get("title", "")),
+                MESSAGES["DRAFT_REPLACE_CONFIRM"].format(title=draft["title"]),
                 reply_markup=keyboard,
             )
             return
-        _set_active_draft(user_id, context, dval.get("title", ""), dval.get("parts", []))
+
+        _set_active_draft(user_id, context, draft["title"], draft["parts"])
         await schedule_users_data_save(context)
         try:
-            await query.answer(MESSAGES["DRAFT_LOADED"].split("\n", 1)[0], show_alert=False)
+            loaded_message = MESSAGES["DRAFT_LOADED"].format(title=draft["title"])
+            await query.answer(truncate(loaded_message, CallbackQueryLimit.ANSWER_CALLBACK_QUERY_TEXT_LENGTH))
         except Exception:
             pass
-        await _render_drafts_list(query, user_id)
-    elif data.startswith(CB_DRAFT_REPLACE_PREFIX):
-        draft_id = data[len(CB_DRAFT_REPLACE_PREFIX):]
-        dval = drafts.get(draft_id)
-        if not dval:
-            await query.edit_message_text(stale_action_text())
-            return
-        _set_active_draft(user_id, context, dval.get("title", ""), dval.get("parts", []))
-        await schedule_users_data_save(context)
-        try:
-            await query.answer(MESSAGES["DRAFT_LOADED"].split("\n", 1)[0], show_alert=False)
-        except Exception:
-            pass
-        await _render_drafts_list(query, user_id)
+        await _render_drafts_list(query, drafts)
     elif data.startswith(CB_DRAFT_DELETE_PREFIX):
         draft_id = data[len(CB_DRAFT_DELETE_PREFIX):]
         dval = drafts.pop(draft_id, None)
@@ -381,43 +324,32 @@ async def drafts_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer(MESSAGES["DRAFT_DELETED"].format(title=(dval or {}).get("title", "")))
         except Exception:
             pass
-        await _render_drafts_list(query, user_id)
+        await _render_drafts_list(query, drafts)
     elif data == CB_DRAFT_BACK:
-        await _render_drafts_list(query, user_id)
+        await _render_drafts_list(query, drafts)
+
+
 
 async def draft_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await ensure_allowed(update, context):
         return ConversationHandler.END
-    parts = get_draft_parts(context)
-    if not parts:
-        await update.message.reply_text(MESSAGES["DRAFT_EMPTY"], reply_markup=drafting_keyboard())
-        return ENTER_BODY
-    context.user_data[K_BODY] = "\n".join(parts)
-    user_id = update.message.from_user.id
-    default_mode = users_data[user_id].settings.get("default_publish_mode", "draft")
-    await update.message.reply_text(
-        MESSAGES["CHOOSE_PUBLICATION_OPTION"],
-        reply_markup=publish_choice_keyboard(default_mode=default_mode),
-    )
-    return ENTER_PUBLISH_CHOICE
-
-
-async def draft_done_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if not await ensure_allowed(update, context):
-        return ConversationHandler.END
-    if not await ensure_private(update, context):
-        return ConversationHandler.END
-    if not await gate_callback(query, context):
-        return ENTER_BODY
+    if query:
+        if not await ensure_private(update, context):
+            return ConversationHandler.END
+        if not await gate_callback(query, context):
+            return ENTER_BODY
+
+    respond = query.edit_message_text if query else update.message.reply_text
     parts = get_draft_parts(context)
     if not parts:
-        await query.edit_message_text(MESSAGES["DRAFT_EMPTY"], reply_markup=drafting_keyboard())
+        await respond(MESSAGES["DRAFT_EMPTY"], reply_markup=drafting_keyboard())
         return ENTER_BODY
+
     context.user_data[K_BODY] = "\n".join(parts)
-    user_id = query.from_user.id
-    default_mode = users_data[user_id].settings.get("default_publish_mode", "draft")
-    await query.edit_message_text(
+    source = query or update.message
+    default_mode = users_data[source.from_user.id].settings.get("default_publish_mode", "draft")
+    await respond(
         MESSAGES["CHOOSE_PUBLICATION_OPTION"],
         reply_markup=publish_choice_keyboard(default_mode=default_mode),
     )
@@ -435,17 +367,7 @@ async def template_insert_cb(update: Update, context: ContextTypes.DEFAULT_TYPE)
     _, key = query.data.split(":", 1)
     tpl = TEMPLATES.get(key)
     if tpl:
-        parts = get_draft_parts(context)
-        parts.append(tpl)
-        set_draft_parts(context, parts)
-        undo_stack = context.user_data.get(K_UNDO_STACK, [])
-        undo_stack.append(tpl)
-        context.user_data[K_UNDO_STACK] = undo_stack
-        # Persist
-        u = users_data[query.from_user.id]
-        u.draft_parts = list(parts)
-        u.undo_stack = list(undo_stack)
-        await schedule_users_data_save(context)
+        await _append_draft_part(context, query.from_user.id, tpl)
         await query.edit_message_text(
             f"📎 Inserted template '{key}'.", reply_markup=drafting_keyboard()
         )

@@ -3,21 +3,12 @@ import json
 import pytest
 
 import storage
-from constants import DEFAULT_PREVIEW_LENGTH
-
-
-@pytest.fixture(autouse=True)
-def clear_users():
-    storage.users_data.clear()
-    yield
-    storage.users_data.clear()
+from constants import DEFAULT_PREVIEW_LENGTH, DRAFTS_MAX
 
 
 @pytest.mark.asyncio
-async def test_load_users_data_sanitizes_malformed_user_fields(monkeypatch, tmp_path):
-    state_dir = tmp_path / "state"
-    users_path = state_dir / "users.json"
-    state_dir.mkdir()
+async def test_load_users_data_sanitizes_malformed_user_fields(tmp_path):
+    users_path = tmp_path / "users.json"
     users_path.write_text(
         json.dumps(
             {
@@ -29,7 +20,7 @@ async def test_load_users_data_sanitizes_malformed_user_fields(monkeypatch, tmp_
                         "undo_stack": {"bad": "shape"},
                         "last_action": ["bad"],
                         "settings": {
-                            "default_publish_mode": "surprise",
+                            "default_publish_mode": ["bad"],
                             "preview_length": 999,
                             "preview_format": "html",
                             "confirm_before_delete": True,
@@ -39,9 +30,6 @@ async def test_load_users_data_sanitizes_malformed_user_fields(monkeypatch, tmp_
             }
         )
     )
-    monkeypatch.setattr(storage, "CONFIG_DIR", str(state_dir))
-    monkeypatch.setattr(storage, "USERS_JSON_PATH", str(users_path))
-
     await storage.load_users_data()
 
     user = storage.users_data[42]
@@ -55,3 +43,29 @@ async def test_load_users_data_sanitizes_malformed_user_fields(monkeypatch, tmp_
         "preview_format": "markdown",
         "confirm_before_delete": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_load_users_data_handles_malformed_envelope(tmp_path):
+    (tmp_path / "users.json").write_text('{"users": null}')
+    storage.users_data[42] = storage.UserData(api_key="key")
+
+    await storage.load_users_data()
+
+    assert storage.users_data == {}
+
+
+@pytest.mark.asyncio
+async def test_load_and_resave_legacy_users_and_newest_drafts(tmp_path):
+    users_path = tmp_path / "users.json"
+    drafts = {str(i): {"parts": ["  body\n"], "updated_ts": i} for i in range(DRAFTS_MAX + 2)}
+    users_path.write_text(json.dumps({"42": "key", "43": {"api_key": "key", "drafts": drafts}}))
+
+    await storage.load_users_data()
+    await storage.save_users_data()
+    await storage.load_users_data()
+
+    assert storage.users_data[42].api_key == "key"
+    saved_drafts = storage.users_data[43].drafts
+    assert list(saved_drafts.keys()) == sorted(str(i) for i in range(2, DRAFTS_MAX + 2))
+    assert all(draft["parts"] == ["  body\n"] for draft in saved_drafts.values())

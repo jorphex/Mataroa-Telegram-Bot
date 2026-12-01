@@ -1,12 +1,10 @@
-# ruff: noqa: F403, F405
-
 import asyncio
-from datetime import datetime
-from functools import lru_cache
 import logging
 import os
 import re
 import time
+from datetime import datetime
+from functools import lru_cache
 from json import JSONDecodeError
 from typing import Any, Optional, Set, Tuple
 from urllib.parse import urlparse
@@ -14,11 +12,24 @@ from urllib.parse import urlparse
 import httpx
 from telegram import InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
-from telegram.helpers import escape_markdown
 from telegram.ext import ContextTypes
+from telegram.helpers import escape_markdown
 
-from constants import *
-from storage import UserData, save_users_data, users_data
+from constants import (
+    ALLOWED_PREVIEW_FORMATS,
+    ALLOWED_PREVIEW_LENGTHS,
+    API_MAX_RETRIES,
+    API_RETRY_BACKOFF,
+    API_URL,
+    DEFAULT_PREVIEW_LENGTH,
+    DRAFT_COOLDOWN_SEC,
+    HTTP_TIMEOUT,
+    K_SAVE_JOB,
+    MESSAGES,
+    SAVE_DEBOUNCE_SEC,
+    SLUG_RE,
+)
+from storage import save_users_data, users_data
 
 logger = logging.getLogger(__name__)
 _http_client: Optional[httpx.AsyncClient] = None
@@ -139,19 +150,15 @@ def is_valid_slug(slug: str) -> bool:
 
 
 def truncate(text: str, length: int) -> str:
+    if length <= 0:
+        return ""
     if len(text) <= length:
         return text
-    return text[: max(0, length - 1)] + "…"
+    return text[:length - 1] + "…"
 
 
 def now_date_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
-
-
-def clamp_button_text(label: str, max_len: int = MAX_BUTTON_TEXT) -> str:
-    if len(label) <= max_len:
-        return label
-    return truncate(label, max_len)
 
 
 def cooldown_ok(
@@ -200,29 +207,18 @@ def safe_truncate_md(s: str, max_len: int) -> str:
     return s[:cut] + "…"
 
 
-def safe_truncate_text(s: str, max_len: int) -> str:
-    """Truncate a plain string to max_len."""
-    if max_len <= 0:
-        return ""
-    if len(s) <= max_len:
-        return s
-    return s[: max(0, max_len - 1)] + "…"
-
-
 def get_effective_preview_length(user_id: int) -> int:
     """Return user's preview length if valid else DEFAULT_PREVIEW_LENGTH."""
-    val = users_data.get(user_id, UserData(api_key="")).settings.get(
-        "preview_length", DEFAULT_PREVIEW_LENGTH
-    )
+    user = users_data.get(user_id)
+    val = user.settings.get("preview_length") if user is not None else None
     if isinstance(val, int) and val in ALLOWED_PREVIEW_LENGTHS:
         return val
     return DEFAULT_PREVIEW_LENGTH
 
 
 def get_preview_format(user_id: int) -> str:
-    val = users_data.get(user_id, UserData(api_key="")).settings.get(
-        "preview_format", "markdown"
-    )
+    user = users_data.get(user_id)
+    val = user.settings.get("preview_format") if user is not None else None
     return val if isinstance(val, str) and val in ALLOWED_PREVIEW_FORMATS else "markdown"
 
 
@@ -314,17 +310,11 @@ async def api_call(
         return response, data
 
 
-# ---------- Token Mapping Helpers ----------
-
-def is_private_chat(update: Update) -> bool:
-    chat = update.effective_chat
-    return bool(chat and chat.type == "private")
-
-
 async def ensure_private(
     update: Update, context: ContextTypes.DEFAULT_TYPE, message: str = MESSAGES["PRIVACY_DM"]
 ) -> bool:
-    if is_private_chat(update):
+    chat = update.effective_chat
+    if chat and chat.type == "private":
         return True
     if update.callback_query:
         try:
@@ -345,56 +335,37 @@ def http_2xx(response: Optional[httpx.Response]) -> bool:
     return bool(response is not None and 200 <= response.status_code < 300)
 
 
-def payload_ok(data: Optional[dict]) -> bool:
+def payload_ok(data: object) -> bool:
     return isinstance(data, dict) and bool(data.get("ok"))
 
 
+def post_details(response: Optional[httpx.Response], data: Any) -> Optional[dict]:
+    if isinstance(data, dict) and (
+        payload_ok(data) or (http_2xx(response) and ("title" in data or "body" in data or "slug" in data))
+    ):
+        return data
+    return None
+
+
 def with_status(message: str, response: Optional[httpx.Response]) -> str:
-    if response is None:
-        return message
-    try:
-        return f"{message} (HTTP {response.status_code})"
-    except Exception:
-        return message
+    return message if response is None else f"{message} (HTTP {response.status_code})"
 
 
 # ---------- Messaging Helper ----------
 async def send_or_edit(
+    update: Update,
     text: str,
     *,
-    update: Optional[Update] = None,
-    query: Optional[Any] = None,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
-    markdown: bool = False,
-    escape_user: bool = False,
-    disable_web_preview: bool = True,
 ) -> None:
     """Send a message or edit an existing callback message with consistent options."""
+    if update.callback_query:
+        respond = update.callback_query.edit_message_text
+    elif update.message:
+        respond = update.message.reply_text
+    else:
+        return
     try:
-        pm = "MarkdownV2" if markdown else None
-        to_send = mdv2(text) if (markdown and escape_user) else text
-        if query is not None:
-            await query.edit_message_text(
-                to_send,
-                reply_markup=reply_markup,
-                parse_mode=pm,
-                disable_web_page_preview=disable_web_preview,
-            )
-            return
-        if update is not None and getattr(update, "message", None) is not None:
-            await update.message.reply_text(
-                to_send,
-                reply_markup=reply_markup,
-                parse_mode=pm,
-                disable_web_page_preview=disable_web_preview,
-            )
+        await respond(text, reply_markup=reply_markup, disable_web_page_preview=True)
     except Exception:
         pass
-
-
-def invalid_slug_text() -> str:
-    return MESSAGES["INVALID_SLUG"]
-
-
-def stale_action_text() -> str:
-    return MESSAGES["INVALID_OR_STALE_ACTION"]
