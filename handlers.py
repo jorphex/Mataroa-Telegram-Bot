@@ -6,6 +6,7 @@ from handler_delete import (
     confirm_delete_handler,
     delete_command,
     enter_delete_slug,
+    guard_delete_countdown,
     inline_delete_start,
     undo_delete_handler,
 )
@@ -32,7 +33,6 @@ from handler_lists import (
 )
 from handler_posts import (
     confirm_post_handler,
-    confirm_update_handler,
     enter_update_slug,
     enter_updated_body,
     enter_updated_title,
@@ -42,6 +42,7 @@ from handler_posts import (
     update_command,
     update_publish_choice,
 )
+from handler_preview import rich_preview
 from handler_settings import (
     error_handler,
     retry_handler,

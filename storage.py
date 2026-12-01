@@ -227,20 +227,31 @@ async def load_users_data() -> None:
         users_data.clear()
 
 
-async def save_users_data() -> None:
+async def save_users_data(
+    *, updated_user: tuple[int, UserData] | None = None, updated_retry: tuple[int, dict[str, Any]] | None = None
+) -> None:
     await ensure_config_dir()
     async with _get_users_data_lock():
-        to_write = {
-            "users": {str(k): v.__dict__ for k, v in users_data.items()},
-        }
+        snapshot = {str(k): v.__dict__ for k, v in users_data.items()}
+        if updated_user is not None:
+            user_id, user = updated_user
+            snapshot[str(user_id)] = user.__dict__
+        elif updated_retry is not None:
+            user_id, action = updated_retry
+            user = users_data[user_id]
+            snapshot[str(user_id)] = {**user.__dict__, "last_action": action}
         tmp_path = USERS_JSON_PATH + ".tmp"
         async with aiofiles.open(tmp_path, "w") as f:
-            await f.write(json.dumps(to_write, indent=2, sort_keys=True))
+            await f.write(json.dumps({"users": snapshot}, indent=2, sort_keys=True))
         try:
             os.chmod(tmp_path, 0o600)
         except Exception:
             pass
         os.replace(tmp_path, USERS_JSON_PATH)
+        if updated_user is not None:
+            users_data[user_id] = user
+        elif updated_retry is not None:
+            user.last_action = action
         try:
             os.chmod(USERS_JSON_PATH, 0o600)
         except Exception:

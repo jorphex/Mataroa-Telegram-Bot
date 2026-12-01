@@ -1,9 +1,10 @@
+import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import httpx
 import pytest
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError
 from telegram.ext import Application, CallbackContext
 
 import handler_delete
@@ -12,26 +13,38 @@ import handler_lists
 import handler_posts
 import handler_settings
 import handler_state
+import handler_utils
 import handlers as h
 import storage
 from constants import (
+    CB_CHOICE_PUBLISH,
     CB_DELETE_PREFIX,
     CB_EDIT_PREFIX,
     CB_LIST_REFRESH,
+    CB_SUBMIT_POST,
+    CB_SUBMIT_UPDATE,
     CB_TOGGLEPUB_PREFIX,
+    CB_UPDATE_CHOICE_PUBLISH,
     ENTER_BODY,
     ENTER_PUBLISH_CHOICE_UPDATE,
     ENTER_TITLE,
-    K_BODY,
     K_BODY_PARTS,
+    K_POST_PREVIEW,
     K_POSTS_CACHE,
     K_TITLE,
     K_UNDO_STACK,
+    K_UPDATE_EDIT,
     MESSAGES,
 )
-from handler_ui import build_manage_post_view
+from handler_ui import (
+    build_manage_post_view,
+    post_result_keyboard,
+    publish_choice_keyboard,
+)
 from handler_utils import allowed_user_ids, extract_message_text
 from storage import UserData, users_data
+
+POST_TARGET = handler_delete.DeleteTarget("key", "post", "a" * 64)
 
 
 class FakeMessage:
@@ -42,7 +55,10 @@ class FakeMessage:
 
     async def reply_text(self, text, **kwargs):
         self.replies.append((text, kwargs))
-        return SimpleNamespace(chat_id=10, message_id=20)
+        async def edit_text(new_text, **new_kwargs):
+            self.replies.append((new_text, new_kwargs))
+
+        return SimpleNamespace(chat_id=10, message_id=20, edit_text=edit_text)
 
 
 class FakeQuery:
@@ -51,9 +67,10 @@ class FakeQuery:
         self.data = data
         self.message = SimpleNamespace(chat_id=10, message_id=20)
         self.edits = []
+        self.answers = []
 
     async def answer(self, *args, **kwargs):
-        pass
+        self.answers.append((args, kwargs))
 
     async def edit_message_text(self, text, **kwargs):
         self.edits.append((text, kwargs))
@@ -70,21 +87,7 @@ class FakeContext:
     def __init__(self):
         self.user_data = {}
         self.application = SimpleNamespace(user_data={})
-
-
-class FakeBot:
-    def __init__(self, *, fail_edit=False):
-        self.fail_edit = fail_edit
-        self.edits = []
-        self.sends = []
-
-    async def edit_message_text(self, **kwargs):
-        if self.fail_edit:
-            raise RuntimeError("edit failed")
-        self.edits.append(kwargs)
-
-    async def send_message(self, chat_id, **kwargs):
-        self.sends.append((chat_id, kwargs))
+        handler_state.begin_workflow(self, "key")
 
 
 class MarkdownRaisesMessage:
@@ -125,6 +128,7 @@ def test_build_manage_post_view_uses_tokenized_actions():
     context = FakeContext()
     post = {
         "title": "Title *x*",
+        "body": "Body",
         "published_at": "2026-06-09",
         "url": "https://example.com/post",
     }
@@ -136,8 +140,32 @@ def test_build_manage_post_view_uses_tokenized_actions():
     assert "Published" in text
     assert rows[0][0].callback_data.startswith(CB_EDIT_PREFIX)
     assert rows[0][1].callback_data.startswith(CB_DELETE_PREFIX)
-    assert rows[1][0].callback_data.startswith(CB_TOGGLEPUB_PREFIX)
+    assert rows[1][0].callback_data.startswith(f"{CB_TOGGLEPUB_PREFIX}unpublish:")
     assert rows[1][1].url == "https://example.com/post"
+    assert rows[2][0].copy_text.text == "my-post"
+
+
+@pytest.mark.parametrize(
+    ("published", "path_length", "can_copy"),
+    [(True, 12, True), (False, 12, False), (True, 300, False)],
+)
+def test_copy_link_only_for_publish_results_with_copyable_urls(published, path_length, can_copy):
+    url = "https://example.com/" + "x" * path_length
+    keyboard = post_result_keyboard("test", url, FakeContext(), published=published)
+    links = keyboard.inline_keyboard[-1]
+    assert links[0].url == url
+    assert any(button.copy_text for button in links) == can_copy
+    if can_copy:
+        assert links[1].copy_text.text == url
+
+
+def test_publish_buttons_are_scoped_to_the_workflow():
+    context = FakeContext()
+    button = publish_choice_keyboard(context).inline_keyboard[0][1]
+    assert button.callback_data == handler_state.workflow_callback_data(context, CB_CHOICE_PUBLISH)
+    assert button.to_dict()["style"] == "success"
+    update_button = publish_choice_keyboard(context, updating=True).inline_keyboard[0][1]
+    assert update_button.callback_data == handler_state.workflow_callback_data(context, CB_UPDATE_CHOICE_PUBLISH)
 
 
 @pytest.mark.asyncio
@@ -161,12 +189,13 @@ async def test_enter_body_preserves_user_whitespace(monkeypatch):
 async def test_enter_updated_body_preserves_user_whitespace():
     users_data[1] = UserData(api_key="key")
     context = FakeContext()
+    context.user_data[K_UPDATE_EDIT] = handler_posts.PostEdit("key", "post", POST_TARGET.fingerprint)
     update = SimpleNamespace(message=FakeMessage("\n# Heading\n", user_id=1))
 
     result = await h.enter_updated_body(update, context)
 
     assert result == ENTER_PUBLISH_CHOICE_UPDATE
-    assert context.user_data[K_BODY] == "\n# Heading\n"
+    assert context.user_data[K_UPDATE_EDIT].body == "\n# Heading\n"
 
 
 @pytest.mark.asyncio
@@ -222,17 +251,17 @@ async def test_submit_create_success_clears_context_and_persistent_draft(monkeyp
     context.user_data.update(
         {
             K_TITLE: "Title",
-            K_BODY: "body",
             K_BODY_PARTS: ["body"],
             K_UNDO_STACK: ["body"],
         }
     )
     query = FakeQuery(user_id=1)
 
-    await handler_posts._submit_create_post(query, context)
+    await handler_posts._submit_create_post(
+        query, context, {"title": "Title", "body": "body", "published_at": None}
+    )
 
     assert K_TITLE not in context.user_data
-    assert K_BODY not in context.user_data
     assert context.user_data[K_BODY_PARTS] == []
     assert users_data[1].draft_title == ""
     assert users_data[1].draft_parts == []
@@ -240,14 +269,176 @@ async def test_submit_create_success_clears_context_and_persistent_draft(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_notify_delete_result_falls_back_to_send_when_edit_fails():
-    bot = FakeBot(fail_edit=True)
-    context = SimpleNamespace(application=SimpleNamespace(bot=bot))
+@pytest.mark.parametrize("updating", [False, True])
+async def test_submit_survives_a_pre_request_save_failure(monkeypatch, updating):
+    users_data[1] = UserData(api_key="key")
+    context = FakeContext()
+    context.bot = SimpleNamespace(send_message=AsyncMock())
+    post = {"slug": "post", "title": "Current title", "body": "Current body", "published_at": None}
+    preview = handler_state.PostPreview(
+        "key", "Title", "body", None, slug="post" if updating else None,
+        fingerprint=handler_state.post_fingerprint(post) if updating else None,
+    )
+    context.user_data[K_POST_PREVIEW] = preview
+    query = FakeQuery(data=preview.callback_data(CB_SUBMIT_UPDATE if updating else CB_SUBMIT_POST))
+    save = AsyncMock(side_effect=[OSError("disk full"), None])
+    responses = [(httpx.Response(204), None)]
+    if updating:
+        responses[:0] = [(httpx.Response(200), post)] * 3
+    api = AsyncMock(side_effect=responses)
+    monkeypatch.setattr(handler_state, "save_users_data", save)
+    monkeypatch.setattr(handler_posts, "api_call", api)
+    monkeypatch.setattr(handler_state, "api_call", api)
 
-    await handler_delete.notify_delete_result(context, 10, 20, "done")
+    await handler_posts.confirm_post_handler(query.as_update(), context)
+    assert context.user_data[K_POST_PREVIEW] is preview
+    context.bot.send_message.assert_awaited_once_with(10, MESSAGES["POST_ATTEMPT_SAVE_FAILED"])
+    assert [call.args[0] for call in api.await_args_list] == (["GET"] if updating else [])
 
-    assert bot.edits == []
-    assert bot.sends == [(10, {"text": "done", "reply_markup": None})]
+    context.user_data.pop("last_tap")
+    await handler_posts.confirm_post_handler(query.as_update(), context)
+    assert [call.args[0] for call in api.await_args_list] == (["GET", "GET", "GET", "PATCH"] if updating else ["POST"])
+    assert K_POST_PREVIEW not in context.user_data
+
+
+@pytest.mark.asyncio
+async def test_submit_stays_consumed_if_storage_fails_after_a_create(monkeypatch):
+    users_data[1] = UserData(api_key="key")
+    context = FakeContext()
+    preview = handler_state.PostPreview("key", "Title", "body", None)
+    context.user_data[K_POST_PREVIEW] = preview
+    query = FakeQuery(data=preview.callback_data(CB_SUBMIT_POST))
+    api = AsyncMock(return_value=(httpx.Response(204), None))
+    monkeypatch.setattr(handler_posts, "api_call", api)
+    monkeypatch.setattr(handler_posts, "save_users_data", AsyncMock(side_effect=OSError("disk full")))
+
+    with pytest.raises(OSError, match="disk full"):
+        await handler_posts.confirm_post_handler(query.as_update(), context)
+    await handler_posts.confirm_post_handler(query.as_update(), context)
+    assert query.answers[-1][0] == (MESSAGES["INVALID_OR_STALE_ACTION"],)
+    api.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_create_with_lost_response_sends_once_and_rejects_retry_after_restart(monkeypatch):
+    users_data[1] = UserData(api_key="key", draft_title="Title", draft_parts=["body"])
+    transport = AsyncMock(side_effect=httpx.ReadTimeout("response lost after create"))
+    context = FakeContext()
+    query = FakeQuery()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        monkeypatch.setattr(handler_utils, "_http_client", client)
+        await handler_posts._submit_create_post(
+            query, context, {"title": "Title", "body": "body", "published_at": None}
+        )
+        assert query.edits[-1] == (MESSAGES["CREATE_OUTCOME_UNKNOWN"], {})
+        await storage.load_users_data()
+        assert users_data[1].draft_parts == ["body"]
+        retry_id = users_data[1].last_action["retry_id"]
+        retry = FakeQuery(data=f"retry:create:{retry_id}")
+        await handler_settings.retry_handler(retry.as_update(), context)
+        assert retry.edits[-1] == (MESSAGES["CREATE_OUTCOME_UNKNOWN"], {})
+    transport.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_retry_update_normalizes_legacy_payload_without_overwriting_the_draft(monkeypatch):
+    users_data[1] = UserData(
+        api_key="key",
+        last_action={
+            "type": "update", "slug": "original", "retry_id": "update-id",
+            "rejected": True, "fingerprint": POST_TARGET.fingerprint,
+            "payload": {"title": "Edited", "body": "body", "slug": "invalid slug"},
+        },
+    )
+    submit = AsyncMock()
+    monkeypatch.setattr(handler_settings, "_submit_update_post", submit)
+    query = FakeQuery(data="retry:update:update-id")
+    context = FakeContext()
+    context.user_data[K_TITLE] = "Current draft"
+
+    await handler_settings.retry_handler(query.as_update(), context)
+
+    submit.assert_awaited_once_with(
+        query, context, "original", {"title": "Edited", "body": "body", "published_at": None},
+        fingerprint=POST_TARGET.fingerprint,
+    )
+    assert context.user_data[K_TITLE] == "Current draft"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("used_legacy_action", [False, True])
+async def test_unverified_slug_rename_cannot_be_retried_after_restart(monkeypatch, used_legacy_action):
+    payload = {"title": "Edited", "body": "body", "published_at": None, "slug": "renamed"}
+    user = UserData(api_key="key")
+    users_data[1] = user
+    context = FakeContext()
+    context.user_data[K_POSTS_CACHE] = {"posts": []}
+    query = FakeQuery()
+    post = {"slug": "original", "title": "Original", "body": "Original", "published_at": None}
+    transport = AsyncMock(side_effect=[
+        httpx.Response(200, json=post), httpx.Response(200, json=post), httpx.ReadTimeout("response lost after rename"),
+    ])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        monkeypatch.setattr(handler_utils, "_http_client", client)
+        if used_legacy_action:
+            user.last_action = {"type": "update", "slug": "original", "retry_id": "unverified", "payload": payload}
+            await storage.save_users_data()
+        else:
+            await handler_posts._submit_update_post(
+                query, context, "original", payload, fingerprint=handler_state.post_fingerprint(post)
+            )
+            assert query.edits[-1] == (MESSAGES["UPDATE_OUTCOME_UNKNOWN"], {})
+            assert K_POSTS_CACHE not in context.user_data
+        await storage.load_users_data()
+        retry_id = users_data[1].last_action["retry_id"]
+        retry = FakeQuery(data=f"retry:update:{retry_id}")
+        await handler_settings.retry_handler(retry.as_update(), context)
+        assert retry.edits[-1] == (MESSAGES["UPDATE_OUTCOME_UNKNOWN"], {})
+    assert [call.args[0].method for call in transport.await_args_list] == (
+        [] if used_legacy_action else ["GET", "GET", "PATCH"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["update", "togglepub"])
+async def test_post_changed_during_retry_save_is_not_patched(monkeypatch, action):
+    previous = {"type": "delete", "slug": "older-post", "retry_id": "earlier", "rejected": True}
+    users_data[1] = UserData(api_key="key", last_action=previous)
+    post = {"slug": "post", "title": "Original", "body": "Original body", "published_at": None}
+    fingerprint = handler_state.post_fingerprint(post)
+    current = post
+
+    async def read(method, *args, **kwargs):
+        assert method == "GET"
+        return httpx.Response(200), current
+
+    async def save_during_replacement(*, updated_retry=None):
+        nonlocal current
+        if updated_retry is not None:
+            current = {**post, "title": "Replacement", "body": "Other post"}
+        await storage.save_users_data(updated_retry=updated_retry)
+
+    api = AsyncMock(side_effect=read)
+    monkeypatch.setattr(handler_state, "api_call", api)
+    monkeypatch.setattr(handler_state, "save_users_data", save_during_replacement)
+    monkeypatch.setattr(handler_posts, "api_call", api)
+    monkeypatch.setattr(handler_lists, "api_call", api)
+    query = FakeQuery()
+    context = FakeContext()
+    if action == "update":
+        await handler_posts._submit_update_post(
+            query, context, "post", {"title": "Edited", "body": "Edited body", "published_at": None},
+            fingerprint=fingerprint,
+        )
+    else:
+        await handler_lists.apply_publish_toggle(
+            query, context, 1, "post", {"published_at": "2026-06-27"}, fingerprint=fingerprint,
+        )
+
+    assert api.await_count == 2
+    assert query.edits[-1][0] == MESSAGES["POST_ACTION_STALE"]
+    await storage.load_users_data()
+    assert users_data[1].last_action == previous
 
 
 @pytest.mark.asyncio
@@ -274,7 +465,7 @@ async def test_stale_retry_button_does_not_run_a_different_action(monkeypatch):
     await handler_settings.retry_handler(query.as_update(), FakeContext())
 
     schedule_delete.assert_not_awaited()
-    assert query.edits[-1][0] == MESSAGES["INVALID_OR_STALE_ACTION"]
+    assert query.answers[-1][0] == (MESSAGES["INVALID_OR_STALE_ACTION"],)
     assert users_data[1].last_action == last_action
 
 
@@ -290,19 +481,60 @@ async def test_stale_delete_retry_does_not_schedule_the_current_action(monkeypat
     await handler_settings.retry_handler(query.as_update(), FakeContext())
 
     schedule_delete.assert_not_awaited()
-    assert query.edits[-1][0] == MESSAGES["INVALID_OR_STALE_ACTION"]
+    assert query.answers[-1][0] == (MESSAGES["INVALID_OR_STALE_ACTION"],)
     assert users_data[1].last_action == last_action
 
 
 @pytest.mark.asyncio
-async def test_delete_is_not_scheduled_if_telegram_does_not_show_undo(monkeypatch):
-    last_action = {"type": "delete", "slug": "post", "retry_id": "last-attempt"}
+async def test_undo_cancels_a_delete_while_its_attempt_is_being_saved(monkeypatch):
+    users_data[1] = UserData(api_key="key")
+    app = Application.builder().token("123:offline").build()
+    context = CallbackContext(app, user_id=1)
+    save_started = asyncio.Event()
+    finish_save = asyncio.Event()
+
+    async def hold_save(*, updated_retry):
+        save_started.set()
+        await finish_save.wait()
+        await storage.save_users_data(updated_retry=updated_retry)
+
+    monkeypatch.setattr(handler_state, "save_users_data", hold_save)
+    query = FakeQuery()
+    scheduling = asyncio.create_task(handler_delete.schedule_delete_with_undo(query.as_update(), context, POST_TARGET))
+    try:
+        await asyncio.wait_for(save_started.wait(), 2)
+        undo_callback = query.edits[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data
+        undo = FakeQuery(data=undo_callback)
+        await handler_delete.undo_delete_handler(undo.as_update(), context)
+        assert undo.edits[-1][0] == MESSAGES["UNDO_DELETE_CANCELLED"].format(slug="post")
+    finally:
+        finish_save.set()
+        await scheduling
+    assert app.job_queue.jobs() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rollback_fails_once", [False, True])
+async def test_delete_retry_restored_if_telegram_does_not_show_undo(monkeypatch, rollback_fails_once):
+    last_action = {
+        "type": "delete", "slug": "post", "retry_id": "last-attempt",
+        "rejected": True, "fingerprint": POST_TARGET.fingerprint,
+    }
     users_data[1] = UserData(api_key="key", last_action=last_action)
-    save = AsyncMock()
-    monkeypatch.setattr(handler_state, "save_users_data", save)
     app = Application.builder().token("123:offline").build()
     context = CallbackContext(app, user_id=1)
     query = FakeQuery(data="retry:delete:last-attempt")
+    replace_file = storage.os.replace
+    writes = 0
+
+    def replace_users_file(source, destination):
+        nonlocal writes
+        writes += 1
+        if rollback_fails_once and writes == 2:
+            raise OSError("transient rollback failure")
+        return replace_file(source, destination)
+
+    monkeypatch.setattr(storage.os, "replace", replace_users_file)
 
     async def telegram_rejects_edit(*args, **kwargs):
         assert app.job_queue.jobs() == ()
@@ -313,64 +545,315 @@ async def test_delete_is_not_scheduled_if_telegram_does_not_show_undo(monkeypatc
         await handler_settings.retry_handler(query.as_update(), context)
 
     assert app.job_queue.jobs() == ()
+    assert writes == (3 if rollback_fails_once else 2)
     assert users_data[1].last_action == last_action
-    save.assert_not_awaited()
+    await storage.load_users_data()
+    assert users_data[1].last_action == last_action
 
 
 @pytest.mark.asyncio
-async def test_storage_failure_cancels_delete_after_undo_is_displayed(monkeypatch):
-    last_action = {"type": "delete", "slug": "previous-post", "retry_id": "last-attempt"}
-    users_data[1] = UserData(api_key="key", last_action=last_action)
-    monkeypatch.setattr(handler_state, "save_users_data", AsyncMock(side_effect=OSError("disk full")))
-    notify = AsyncMock()
-    monkeypatch.setattr(handler_delete, "notify_delete_result", notify)
+async def test_lost_countdown_edit_response_does_not_restore_retry(monkeypatch):
+    users_data[1] = UserData(api_key="key", last_action={
+        "type": "delete", "slug": "post", "retry_id": "old-retry",
+        "rejected": True, "fingerprint": POST_TARGET.fingerprint,
+    })
     app = Application.builder().token("123:offline").build()
     context = CallbackContext(app, user_id=1)
-    query = FakeQuery()
+    query = FakeQuery(data="retry:delete:old-retry")
+    original_edit = query.edit_message_text
+    notify = AsyncMock()
+    monkeypatch.setattr(handler_delete, "notify_delete_result", notify)
 
-    with pytest.raises(OSError, match="disk full"):
-        await handler_delete.schedule_delete_with_undo(query.as_update(), context, "post")
+    async def edit_and_lose_response(*args, **kwargs):
+        await original_edit(*args, **kwargs)
+        raise NetworkError("response lost after the edit")
 
-    assert query.edits[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data.startswith("undodel:")
+    query.edit_message_text = edit_and_lose_response
+    with pytest.raises(NetworkError):
+        await handler_settings.retry_handler(query.as_update(), context)
+
+    notify.assert_awaited_once_with(context, 10, 20, MESSAGES["DELETE_NOT_QUEUED"].format(slug="post"), owner=ANY)
+    await storage.load_users_data()
+    replay = FakeQuery(data=query.data)
+    await handler_settings.retry_handler(replay.as_update(), context)
+    assert replay.answers[-1][0] == (MESSAGES["INVALID_OR_STALE_ACTION"],)
     assert app.job_queue.jobs() == ()
-    assert users_data[1].last_action == last_action
-    notify.assert_awaited_once_with(context, 10, 20, MESSAGES["FAILED_DELETE_POST_FMT"].format(slug="post"))
 
 
 @pytest.mark.asyncio
-async def test_delete_retry_survives_restart_and_can_only_be_used_once(monkeypatch):
+@pytest.mark.parametrize("failure", ["delivery", "save"])
+async def test_failed_delete_replacement_preserves_original_undo(monkeypatch, failure):
+    user = users_data[1] = UserData(api_key="key")
+    app = Application.builder().token("123:offline").build()
+    context = CallbackContext(app, user_id=1)
+    initial = FakeQuery()
+    await handler_delete.schedule_delete_with_undo(initial.as_update(), context, POST_TARGET)
+    (original,) = app.job_queue.jobs()
+    original_action = user.last_action
+    original_undo = initial.edits[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data
+    replacement = FakeQuery()
+    if failure == "delivery":
+        replacement.edit_message_text = AsyncMock(side_effect=BadRequest("Message to edit not found"))
+        expected_error = BadRequest
+    else:
+        monkeypatch.setattr(handler_state, "save_users_data", AsyncMock(side_effect=OSError("disk full")))
+        expected_error = OSError
+
+    with monkeypatch.context() as terminal:
+        terminal.setattr(handler_delete, "notify_delete_result", AsyncMock())
+        with pytest.raises(expected_error):
+            await handler_delete.schedule_delete_with_undo(replacement.as_update(), context, POST_TARGET)
+
+    assert app.job_queue.jobs() == (original,)
+    assert user.last_action is original_action
+    undo = FakeQuery(data=original_undo)
+    await handler_delete.undo_delete_handler(undo.as_update(), context)
+    assert undo.edits[-1][0] == MESSAGES["UNDO_DELETE_CANCELLED"].format(slug="post")
+    assert app.job_queue.jobs() == ()
+
+
+@pytest.mark.asyncio
+async def test_undo_during_second_delete_save_preserves_first_rejection(monkeypatch, due_delete_job):
+    user = users_data[1] = UserData(api_key="key")
+    app = Application.builder().token("123:offline").build()
+    context = CallbackContext(app, user_id=1)
+    monkeypatch.setattr(handler_delete, "_read_delete_target", AsyncMock(return_value=(POST_TARGET, None)))
+    await handler_delete.schedule_delete_with_undo(FakeQuery().as_update(), context, POST_TARGET)
+    (original,) = app.job_queue.jobs()
+    old_retry = user.last_action["retry_id"]
+    original.schedule_removal()
+    deleting, reject, saving, finish_save = (asyncio.Event() for _ in range(4))
+    notify = AsyncMock()
+    deliver = handler_delete.notify_delete_result
+
+    async def capture_result(*args, **kwargs):
+        if kwargs.get("query") is not None:
+            await deliver(*args, **kwargs)
+        else:
+            await notify(*args, **kwargs)
+
+    async def reject_delete(*args, **kwargs):
+        deleting.set()
+        await reject.wait()
+        return httpx.Response(403), None
+
+    async def hold_save(*, updated_retry):
+        saving.set()
+        await finish_save.wait()
+        await storage.save_users_data(updated_retry=updated_retry)
+
+    monkeypatch.setattr(handler_delete, "api_call", reject_delete)
+    monkeypatch.setattr(handler_delete, "notify_delete_result", capture_result)
+    executing = asyncio.create_task(handler_delete.execute_delete_job(CallbackContext.from_job(due_delete_job(original), app)))
+    await asyncio.wait_for(deleting.wait(), 2)
+    monkeypatch.setattr(handler_state, "save_users_data", hold_save)
+    second = FakeQuery()
+    second.message.message_id = 21
+    target = handler_delete.DeleteTarget("key", "other-post", POST_TARGET.fingerprint)
+    scheduling = asyncio.create_task(handler_delete.schedule_delete_with_undo(second.as_update(), context, target))
+    try:
+        await asyncio.wait_for(saving.wait(), 2)
+        undo = FakeQuery(data=second.edits[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data)
+        await handler_delete.undo_delete_handler(undo.as_update(), context)
+        reject.set()
+        await asyncio.sleep(0)
+        notify.assert_not_awaited()
+    finally:
+        reject.set()
+        finish_save.set()
+        await asyncio.gather(scheduling, executing)
+
+    keyboard = notify.await_args.kwargs["reply_markup"]
+    assert keyboard.inline_keyboard[0][0].callback_data == f"retry:delete:{old_retry}"
+    await storage.load_users_data()
+    assert users_data[1].last_action["retry_id"] == old_retry
+    assert users_data[1].last_action["rejected"] is True
+    assert app.job_queue.jobs() == ()
+
+
+@pytest.mark.asyncio
+async def test_undo_of_armed_deletes_restores_the_first_pending_attempt(monkeypatch, due_delete_job):
+    user = users_data[1] = UserData(api_key="key")
+    app = Application.builder().token("123:offline").build()
+    context = CallbackContext(app, user_id=1)
+    monkeypatch.setattr(handler_delete, "_read_delete_target", AsyncMock(return_value=(POST_TARGET, None)))
+    monkeypatch.setattr(handler_delete, "api_call", AsyncMock(return_value=(httpx.Response(403), None)))
+    notify = AsyncMock()
+    monkeypatch.setattr(handler_delete, "notify_delete_result", notify)
+    await handler_delete.schedule_delete_with_undo(FakeQuery().as_update(), context, POST_TARGET)
+    (first,) = app.job_queue.jobs()
+    first_action = user.last_action
+
+    later = []
+    for message_id, slug in enumerate(("second-post", "third-post"), 21):
+        query = FakeQuery()
+        query.message.message_id = message_id
+        target = handler_delete.DeleteTarget("key", slug, POST_TARGET.fingerprint)
+        await handler_delete.schedule_delete_with_undo(query.as_update(), context, target)
+        later.append(query.edits[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data)
+
+    for data in later:
+        undo = FakeQuery(data=data)
+        await handler_delete.undo_delete_handler(undo.as_update(), context)
+    assert app.job_queue.jobs() == (first,)
+    assert user.last_action is first_action
+
+    first.schedule_removal()
+    await handler_delete.execute_delete_job(CallbackContext.from_job(due_delete_job(first), app))
+    keyboard = notify.await_args.kwargs["reply_markup"]
+    assert keyboard.inline_keyboard[0][0].callback_data == f"retry:delete:{first_action['retry_id']}"
+    await storage.load_users_data()
+    assert users_data[1].last_action == {**first_action, "rejected": True}
+
+
+@pytest.mark.asyncio
+async def test_undo_during_retry_delivery_cannot_restore_the_used_retry():
+    initial = {
+        "type": "delete", "slug": "post", "retry_id": "rejected-attempt",
+        "rejected": True, "fingerprint": POST_TARGET.fingerprint,
+    }
+    users_data[1] = UserData(api_key="key", last_action=initial)
+    app = Application.builder().token("123:offline").build()
+    context = CallbackContext(app, user_id=1)
+    sent = asyncio.Event()
+    release = asyncio.Event()
+    retry_button = handler_state.retry_callback_data("delete", initial["retry_id"])
+    query = FakeQuery(data=retry_button)
+    edit = query.edit_message_text
+
+    async def hold_delivery(*args, **kwargs):
+        await edit(*args, **kwargs)
+        sent.set()
+        await release.wait()
+
+    query.edit_message_text = hold_delivery
+    task = asyncio.create_task(handler_settings.retry_handler(query.as_update(), context))
+    try:
+        await asyncio.wait_for(sent.wait(), 2)
+        undo_button = query.edits[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data
+        undo = FakeQuery(data=undo_button)
+        await handler_delete.undo_delete_handler(undo.as_update(), context)
+        assert undo.edits[-1][0] == MESSAGES["UNDO_DELETE_CANCELLED"].format(slug="post")
+    finally:
+        release.set()
+        await task
+
+    await storage.load_users_data()
+    context.user_data.pop("last_tap")
+    stale = FakeQuery(data=retry_button)
+    await handler_settings.retry_handler(stale.as_update(), context)
+    assert stale.answers[-1][0] == (MESSAGES["INVALID_OR_STALE_ACTION"],)
+    assert not stale.edits
+    assert app.job_queue.jobs() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_unverified_delete_cannot_be_retried_after_reload(monkeypatch, legacy, due_delete_job):
+    monkeypatch.setattr(handler_delete, "_read_delete_target", AsyncMock(return_value=(POST_TARGET, None)))
     users_data[1] = UserData(api_key="key")
     app = Application.builder().token("123:offline").build()
     context = CallbackContext(app, user_id=1)
-    api = AsyncMock(return_value=(httpx.Response(403), None))
+    transport = AsyncMock(side_effect=httpx.ReadTimeout("response lost after delete"))
     notify = AsyncMock()
-    monkeypatch.setattr(handler_delete, "api_call", api)
     monkeypatch.setattr(handler_delete, "notify_delete_result", notify)
-    query = FakeQuery()
-    await handler_delete.schedule_delete_with_undo(query.as_update(), context, "post")
-    (failed_job,) = app.job_queue.jobs()
-    failed_job.schedule_removal()
-    await handler_delete.execute_delete_job(CallbackContext.from_job(failed_job, app))
-    keyboard = notify.await_args.kwargs["reply_markup"]
-    retry_button = keyboard.inline_keyboard[0][0].callback_data
-    retry_id = users_data[1].last_action["retry_id"]
-    assert retry_button == f"retry:delete:{retry_id}"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        monkeypatch.setattr(handler_utils, "_http_client", client)
+        if legacy:
+            users_data[1].last_action = {"type": "delete", "slug": "post", "retry_id": "legacy"}
+            await storage.save_users_data()
+        else:
+            context.user_data[K_POSTS_CACHE] = {"posts": []}
+            await handler_delete.schedule_delete_with_undo(FakeQuery().as_update(), context, POST_TARGET)
+            (job,) = app.job_queue.jobs()
+            job.schedule_removal()
+            await handler_delete.execute_delete_job(CallbackContext.from_job(due_delete_job(job), app))
+            assert notify.await_args.args[-1] == MESSAGES["DELETE_OUTCOME_UNKNOWN"].format(slug="post")
+            assert notify.await_args.kwargs["reply_markup"] is None
+            assert K_POSTS_CACHE not in context.user_data
 
-    await storage.load_users_data()
+        await storage.load_users_data()
+        retry_id = users_data[1].last_action["retry_id"]
+        retry = FakeQuery(data=handler_state.retry_callback_data("delete", retry_id))
+        await handler_settings.retry_handler(retry.as_update(), context)
+        assert retry.edits[-1][0] == MESSAGES["DELETE_OUTCOME_UNKNOWN"].format(slug="post")
+    assert app.job_queue.jobs() == ()
+    assert transport.await_count == (0 if legacy else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_retry", [False, True])
+async def test_changed_delete_target_is_never_sent_to_delete_endpoint(monkeypatch, after_retry, due_delete_job):
+    users_data[1] = UserData(api_key="key")
     app = Application.builder().token("123:offline").build()
     context = CallbackContext(app, user_id=1)
-    retry = FakeQuery(data=retry_button)
-    await handler_settings.retry_handler(retry.as_update(), context)
+    post = {"slug": "post", "title": "Original", "body": "Original body", "published_at": None}
+    methods = []
 
-    (retry_job,) = app.job_queue.jobs()
-    assert retry_job.data["slug"] == "post"
-    assert retry_job.data["retry_id"] != retry_id
-    context.user_data.pop("last_tap")
-    duplicate = FakeQuery(data=retry_button)
-    await handler_settings.retry_handler(duplicate.as_update(), context)
-    assert app.job_queue.jobs() == (retry_job,)
-    assert duplicate.edits[-1][0] == MESSAGES["INVALID_OR_STALE_ACTION"]
-    api.assert_awaited_once()
+    async def api(method, api_key, **kwargs):
+        methods.append(method)
+        if method == "GET":
+            return httpx.Response(200), post
+        return httpx.Response(403), None
+
+    monkeypatch.setattr(handler_delete, "api_call", api)
+    notify = AsyncMock()
+    monkeypatch.setattr(handler_delete, "notify_delete_result", notify)
+    message = FakeMessage("/delete post")
+    update = SimpleNamespace(
+        message=message, callback_query=None, effective_user=message.from_user,
+        effective_chat=SimpleNamespace(id=10, type="private"),
+    )
+    context.args = ["post"]
+    await handler_delete.delete_command(update, context)
+    approve = FakeQuery(data=message.replies[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data)
+    await handler_delete.confirm_delete_handler(approve.as_update(), context)
+    (job,) = app.job_queue.jobs()
+    job.schedule_removal()
+    if after_retry:
+        await handler_delete.execute_delete_job(CallbackContext.from_job(due_delete_job(job), app))
+        retry_button = notify.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        await storage.load_users_data()
+        context.user_data.pop("last_tap")
+        retry = FakeQuery(data=retry_button)
+        await handler_settings.retry_handler(retry.as_update(), context)
+        (job,) = app.job_queue.jobs()
+        job.schedule_removal()
+
+    post = {**post, "title": "Replacement", "body": "Different post"}
+    await handler_delete.execute_delete_job(CallbackContext.from_job(due_delete_job(job), app))
+    assert methods == (["GET", "GET", "DELETE", "GET"] if after_retry else ["GET", "GET"])
+    assert notify.await_args.args[-1] == MESSAGES["DELETE_TARGET_CHANGED"].format(slug="post")
+    assert not notify.await_args.kwargs.get("reply_markup")
+
+
+@pytest.mark.asyncio
+async def test_list_discards_response_overtaken_by_invalidation(monkeypatch):
+    users_data[1] = UserData(api_key="key")
+    context = FakeContext()
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    requests = []
+
+    async def read(*args, **kwargs):
+        requests.append(args)
+        if len(requests) == 1:
+            waiting.set()
+            await release.wait()
+            return httpx.Response(200), {"post_list": [{"slug": "deleted"}]}
+        return httpx.Response(200), {"post_list": []}
+
+    monkeypatch.setattr(handler_lists, "api_call", read)
+    list_task = asyncio.create_task(handler_lists.fetch_posts_for_user(1, context))
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        handler_state.invalidate_posts_cache(context)
+    finally:
+        release.set()
+    posts, _ = await list_task
+    cached_posts, _ = await handler_lists.fetch_posts_for_user(1, context)
+    assert posts == cached_posts == []
+    assert len(requests) == 2
 
 
 @pytest.mark.asyncio
@@ -396,15 +879,21 @@ async def test_save_draft_converts_numeric_title_from_legacy_retry_state(monkeyp
 @pytest.mark.asyncio
 async def test_publish_toggle_retry_reuses_payload_and_refreshes_list(monkeypatch):
     users_data[1] = UserData(api_key="key")
+    post = {"slug": "old-post", "title": "Old post", "body": "Body", "published_at": "2026-06-09"}
     api_call = AsyncMock(side_effect=[
-        (httpx.Response(200), {"slug": "old-post", "published_at": "2026-06-09"}),
+        (httpx.Response(200), post),
+        (httpx.Response(200), post),
         (httpx.Response(400), None),
+        (httpx.Response(200), post),
+        (httpx.Response(200), post),
         (httpx.Response(204), None),
         (httpx.Response(200), []),
     ])
     monkeypatch.setattr(handler_lists, "api_call", api_call)
+    monkeypatch.setattr(handler_state, "api_call", api_call)
     context = FakeContext()
-    toggle = FakeQuery(data=f"{CB_TOGGLEPUB_PREFIX}old-post")
+    token = handler_state.token_for_slug(context, "old-post", fingerprint=handler_state.post_fingerprint(post))
+    toggle = FakeQuery(data=f"{CB_TOGGLEPUB_PREFIX}unpublish:{token}")
 
     await handler_lists.toggle_publish_handler(toggle.as_update(), context)
 
@@ -415,60 +904,8 @@ async def test_publish_toggle_retry_reuses_payload_and_refreshes_list(monkeypatc
     query = FakeQuery(data=retry)
     await handler_settings.retry_handler(query.as_update(), context)
 
-    assert [call.args[0] for call in api_call.await_args_list] == ["GET", "PATCH", "PATCH", "GET"]
-    assert api_call.await_args_list[1] == api_call.await_args_list[2]
+    assert [call.args[0] for call in api_call.await_args_list] == ["GET", "GET", "PATCH", "GET", "GET", "PATCH", "GET"]
+    assert api_call.await_args_list[2] == api_call.await_args_list[5]
     assert context.user_data[K_POSTS_CACHE]["posts"] == []
     assert users_data[1].last_action == {}
     assert query.edits[-1][1]["parse_mode"] == "MarkdownV2"
-
-
-@pytest.mark.asyncio
-async def test_delete_jobs_share_user_context_and_ignore_replaced_or_undone_jobs(monkeypatch):
-    user = UserData(api_key="key")
-    user.settings["confirm_before_delete"] = False
-    users_data[1] = user
-    app = Application.builder().token("123:offline").build()
-    context = CallbackContext(app, user_id=1)
-    message = FakeMessage("/delete old-post")
-    update = SimpleNamespace(
-        callback_query=None,
-        message=message,
-        effective_user=message.from_user,
-        effective_chat=SimpleNamespace(id=10, type="private"),
-    )
-    api_call = AsyncMock(return_value=(httpx.Response(204), None))
-    notify = AsyncMock()
-    monkeypatch.setattr(handler_delete, "api_call", api_call)
-    monkeypatch.setattr(handler_delete, "notify_delete_result", notify)
-    context.args = ["old-post"]
-
-    await handler_delete.delete_command(update, context)
-    (original,) = app.job_queue.jobs()
-    assert original.user_id == 1
-    assert (original.data["chat_id"], original.data["message_id"]) == (10, 20)
-    undo_button = message.replies[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data
-
-    inline = FakeQuery(data=f"{CB_DELETE_PREFIX}old-post")
-    await handler_delete.inline_delete_start(inline.as_update(), context)
-    (replacement,) = app.job_queue.jobs()
-    assert replacement is not original
-    await handler_delete.execute_delete_job(CallbackContext.from_job(original, app))
-    api_call.assert_not_awaited()
-
-    context.user_data.pop("last_tap")
-    undo = FakeQuery(data=undo_button)
-    await handler_delete.undo_delete_handler(undo.as_update(), context)
-    assert undo.edits[-1][0] == MESSAGES["UNDO_DELETE_CANCELLED"].format(slug="old-post")
-    assert not app.job_queue.jobs()
-    await handler_delete.execute_delete_job(CallbackContext.from_job(replacement, app))
-    api_call.assert_not_awaited()
-
-    await handler_delete.delete_command(update, context)
-    (final_job,) = app.job_queue.jobs()
-    context.user_data[K_POSTS_CACHE] = {"posts": []}
-    await handler_delete.execute_delete_job(CallbackContext.from_job(final_job, app))
-    api_call.assert_awaited_once_with("DELETE", "key", slug="old-post")
-    notify.assert_awaited_once()
-    assert notify.await_args.args[1:] == (10, 20, MESSAGES["POST_DELETED"].format(slug="old-post"))
-    assert K_POSTS_CACHE not in context.user_data
-    assert user.last_action == {}

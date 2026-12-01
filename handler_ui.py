@@ -1,6 +1,7 @@
 from typing import Any, List, Optional, Tuple
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import KeyboardButtonStyle
 from telegram.ext import ContextTypes
 
 from constants import (
@@ -13,6 +14,7 @@ from constants import (
     CB_DRAFT_DONE,
     CB_DRAFT_OPEN_PREFIX,
     CB_DRAFT_PREVIEW,
+    CB_DRAFT_RICH_PREVIEW,
     CB_DRAFT_SAVE,
     CB_DRAFT_UNDO,
     CB_EDIT_PREFIX,
@@ -23,12 +25,21 @@ from constants import (
     CB_SLUGSYNC,
     CB_TMPL_PREFIX,
     CB_TOGGLEPUB_PREFIX,
+    CB_UPDATE_CHOICE_DRAFT,
+    CB_UPDATE_CHOICE_PUBLISH,
     MAX_BUTTON_TEXT,
+    MAX_COPY_TEXT_CHARS,
     MAX_PREVIEW_CHARS,
     MESSAGES,
     POSTS_PAGE_SIZE,
 )
-from handler_state import retry_callback_data, token_for_slug
+from handler_state import (
+    PostPreview,
+    post_fingerprint,
+    retry_callback_data,
+    token_for_slug,
+    workflow_callback_data,
+)
 from handler_utils import (
     is_valid_absolute_url,
     mdv2,
@@ -37,9 +48,9 @@ from handler_utils import (
 )
 
 
-def cancel_keyboard() -> InlineKeyboardMarkup:
+def cancel_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
     """Build a Cancel inline keyboard."""
-    return InlineKeyboardMarkup([[InlineKeyboardButton(MESSAGES["BUTTON_CANCEL"], callback_data=CB_CANCEL)]])
+    return InlineKeyboardMarkup([[_workflow_button(context, "BUTTON_CANCEL", CB_CANCEL)]])
 
 
 def retry_keyboard(action: dict[str, Any]) -> InlineKeyboardMarkup:
@@ -49,32 +60,41 @@ def retry_keyboard(action: dict[str, Any]) -> InlineKeyboardMarkup:
     )
 
 
-def drafting_keyboard() -> InlineKeyboardMarkup:
+def drafting_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
     """Build the drafting controls keyboard (done/preview/clear/undo/templates)."""
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(MESSAGES["BUTTON_DONE"], callback_data=CB_DRAFT_DONE),
-                InlineKeyboardButton(MESSAGES["BUTTON_PREVIEW"], callback_data=CB_DRAFT_PREVIEW),
-                InlineKeyboardButton(MESSAGES["BUTTON_DRAFT_SAVE"], callback_data=CB_DRAFT_SAVE),
+                _workflow_button(context, "BUTTON_DONE", CB_DRAFT_DONE),
+                _workflow_button(context, "BUTTON_PREVIEW", CB_DRAFT_PREVIEW),
+                _workflow_button(context, "BUTTON_DRAFT_SAVE", CB_DRAFT_SAVE),
             ],
             [
-                InlineKeyboardButton(MESSAGES["BUTTON_CLEAR"], callback_data=CB_DRAFT_CLEAR),
-                InlineKeyboardButton(MESSAGES["BUTTON_UNDO_LAST"], callback_data=CB_DRAFT_UNDO),
+                _workflow_button(context, "BUTTON_RICH_PREVIEW", CB_DRAFT_RICH_PREVIEW),
+                _workflow_button(context, "BUTTON_CLEAR", CB_DRAFT_CLEAR),
+                _workflow_button(context, "BUTTON_UNDO_LAST", CB_DRAFT_UNDO),
             ],
             [
-                InlineKeyboardButton(MESSAGES["BUTTON_TEMPLATE_OUTLINE"], callback_data=f"{CB_TMPL_PREFIX}outline"),
-                InlineKeyboardButton(MESSAGES["BUTTON_TEMPLATE_NOTES"], callback_data=f"{CB_TMPL_PREFIX}notes"),
+                _workflow_button(context, "BUTTON_TEMPLATE_OUTLINE", f"{CB_TMPL_PREFIX}outline"),
+                _workflow_button(context, "BUTTON_TEMPLATE_NOTES", f"{CB_TMPL_PREFIX}notes"),
             ],
             [
-                InlineKeyboardButton(MESSAGES["BUTTON_TEMPLATE_LINKS"], callback_data=f"{CB_TMPL_PREFIX}links"),
-                InlineKeyboardButton(MESSAGES["BUTTON_CANCEL"], callback_data=CB_CANCEL),
+                _workflow_button(context, "BUTTON_TEMPLATE_LINKS", f"{CB_TMPL_PREFIX}links"),
+                _workflow_button(context, "BUTTON_CANCEL", CB_CANCEL),
             ],
         ]
     )
 
 
-def publish_choice_keyboard(default_mode: Optional[str] = None) -> InlineKeyboardMarkup:
+def _workflow_button(
+    context: ContextTypes.DEFAULT_TYPE, message_key: str, action: str
+) -> InlineKeyboardButton:
+    return InlineKeyboardButton(MESSAGES[message_key], callback_data=workflow_callback_data(context, action))
+
+
+def publish_choice_keyboard(
+    context: ContextTypes.DEFAULT_TYPE, default_mode: Optional[str] = None, *, updating: bool = False
+) -> InlineKeyboardMarkup:
     """Build keyboard to choose draft vs publish (with default marked)."""
     draft_label = MESSAGES["BUTTON_SAVE_DRAFT"]
     publish_label = MESSAGES["BUTTON_PUBLISH_NOW"]
@@ -85,21 +105,44 @@ def publish_choice_keyboard(default_mode: Optional[str] = None) -> InlineKeyboar
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(draft_label, callback_data=CB_CHOICE_DRAFT),
-                InlineKeyboardButton(publish_label, callback_data=CB_CHOICE_PUBLISH),
+                InlineKeyboardButton(
+                    draft_label,
+                    callback_data=workflow_callback_data(
+                        context, CB_UPDATE_CHOICE_DRAFT if updating else CB_CHOICE_DRAFT
+                    ),
+                ),
+                InlineKeyboardButton(
+                    publish_label,
+                    callback_data=workflow_callback_data(
+                        context, CB_UPDATE_CHOICE_PUBLISH if updating else CB_CHOICE_PUBLISH
+                    ),
+                    style=KeyboardButtonStyle.SUCCESS,
+                ),
             ],
-            [InlineKeyboardButton(MESSAGES["BUTTON_CANCEL"], callback_data=CB_CANCEL)],
+            [_workflow_button(context, "BUTTON_CANCEL", CB_CANCEL)],
         ]
     )
 
 
 def preview_submit_keyboard(
-    submit_callback: str, *, include_slug_sync: bool = False
+    context: ContextTypes.DEFAULT_TYPE, preview: PostPreview, submit_callback: str, *, rich_callback: str
 ) -> InlineKeyboardMarkup:
-    row = [InlineKeyboardButton(MESSAGES["BUTTON_SUBMIT"], callback_data=submit_callback)]
-    if include_slug_sync:
-        row.append(InlineKeyboardButton(MESSAGES["BUTTON_TOGGLE_SLUGSYNC"], callback_data=CB_SLUGSYNC))
-    return InlineKeyboardMarkup([row, [InlineKeyboardButton(MESSAGES["BUTTON_CANCEL"], callback_data=CB_CANCEL)]])
+    row = [InlineKeyboardButton(MESSAGES["BUTTON_SUBMIT"], callback_data=preview.callback_data(submit_callback))]
+    if preview.suggested_slug:
+        row.append(InlineKeyboardButton(
+            MESSAGES["BUTTON_TOGGLE_SLUGSYNC"], callback_data=preview.callback_data(CB_SLUGSYNC)
+        ))
+    return InlineKeyboardMarkup(
+        [
+            row,
+            [
+                InlineKeyboardButton(
+                    MESSAGES["BUTTON_RICH_PREVIEW"], callback_data=preview.callback_data(rich_callback)
+                ),
+                _workflow_button(context, "BUTTON_CANCEL", CB_CANCEL),
+            ],
+        ]
+    )
 
 
 def _escape_preview_text(text: str) -> str:
@@ -184,11 +227,17 @@ def _post_action_row(token: str) -> List[InlineKeyboardButton]:
 
 
 def post_result_keyboard(
-    slug: Optional[str], url: Optional[str], context: ContextTypes.DEFAULT_TYPE
+    slug: Optional[str], url: Optional[str], context: ContextTypes.DEFAULT_TYPE, *, published: bool
 ) -> Optional[InlineKeyboardMarkup]:
-    rows = [_post_action_row(token_for_slug(context, slug))] if slug else []
+    rows = []
+    if slug:
+        token = token_for_slug(context, slug)
+        rows.append([InlineKeyboardButton(MESSAGES["BUTTON_MANAGE"], callback_data=f"{CB_LIST_PREFIX}manage:{token}")])
     if url and is_valid_absolute_url(url):
-        rows.append([InlineKeyboardButton(MESSAGES["BUTTON_OPEN"], url=url)])
+        links = [InlineKeyboardButton(MESSAGES["BUTTON_OPEN"], url=url)]
+        if published and len(url) <= MAX_COPY_TEXT_CHARS:
+            links.append(InlineKeyboardButton(MESSAGES["BUTTON_COPY_LINK"], copy_text=CopyTextButton(url)))
+        rows.append(links)
     return InlineKeyboardMarkup(rows) if rows else None
 
 
@@ -296,17 +345,22 @@ def build_manage_post_view(
         f"*Slug:*\n{mdv2(slug)}\n\n"
         f"*Status:*\n{mdv2(status)}"
     )
-    token = token_for_slug(context, slug)
-    rows = [_post_action_row(token)]
-    toggle_label = MESSAGES["BUTTON_UNPUBLISH"] if is_pub else MESSAGES["BUTTON_PUBLISH"]
-    actions = [
-        InlineKeyboardButton(toggle_label, callback_data=f"{CB_TOGGLEPUB_PREFIX}{token}")
-    ]
+    rows = []
+    actions = []
+    fingerprint = post_fingerprint(post)
+    if fingerprint is not None:
+        token = token_for_slug(context, slug, fingerprint=fingerprint)
+        rows.append(_post_action_row(token))
+        mode = "unpublish" if is_pub else "publish"
+        label = MESSAGES["BUTTON_UNPUBLISH"] if is_pub else MESSAGES["BUTTON_PUBLISH"]
+        actions.append(InlineKeyboardButton(label, callback_data=f"{CB_TOGGLEPUB_PREFIX}{mode}:{token}"))
     if is_valid_absolute_url(url):
         actions.append(InlineKeyboardButton(MESSAGES["BUTTON_OPEN"], url=url))
-    rows.append(actions)
+    if actions:
+        rows.append(actions)
     rows.append(
         [
+            InlineKeyboardButton(MESSAGES["BUTTON_COPY_SLUG"], copy_text=CopyTextButton(slug)),
             InlineKeyboardButton(
                 MESSAGES["BUTTON_BACK_TO_LIST"], callback_data=f"{CB_LIST_PREFIX}back"
             )

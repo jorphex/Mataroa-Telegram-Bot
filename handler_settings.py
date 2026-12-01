@@ -1,7 +1,9 @@
 import logging
 import time
+from contextlib import suppress
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from constants import (
@@ -11,14 +13,9 @@ from constants import (
     CB_SETTINGS_MODE,
     CB_SETTINGS_PREV_PREFIX,
     DEFAULT_PREVIEW_LENGTH,
-    K_BODY,
-    K_CURRENT_SLUG,
-    K_FINAL_SLUG,
-    K_PUBLISHED_AT,
-    K_TITLE,
     MESSAGES,
 )
-from handler_delete import schedule_delete_with_undo
+from handler_delete import DeleteTarget, schedule_delete_with_undo
 from handler_lists import apply_publish_toggle
 from handler_posts import _submit_create_post, _submit_update_post
 from handler_state import gate_callback, retry_callback_data
@@ -134,6 +131,25 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(with_status(MESSAGES["STATUS_API_UNREACHABLE"], response))
 
 
+def _post_retry_payload(payload: dict, current_slug: str | None) -> dict | None:
+    title, body, published_at = payload.get("title"), payload.get("body"), payload.get("published_at")
+    if not isinstance(title, str) or not isinstance(body, str):
+        return None
+    if published_at is not None and not isinstance(published_at, str):
+        return None
+
+    post = {"title": title, "body": body, "published_at": published_at}
+    proposed_slug = payload.get("slug")
+    if (
+        current_slug
+        and isinstance(proposed_slug, str)
+        and proposed_slug != current_slug
+        and is_valid_slug(proposed_slug)
+    ):
+        post["slug"] = proposed_slug
+    return post
+
+
 # ----- Retry Handler -----
 async def retry_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -141,15 +157,10 @@ async def retry_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not await ensure_private(update, context):
         return
-    if not await gate_callback(query, context):
-        return
     user_id = await ensure_api_key_or_prompt(update, context)
     if not user_id:
         return
     last = users_data[user_id].last_action
-    if not last:
-        await query.edit_message_text(MESSAGES["NO_ACTION_TO_RETRY"])
-        return
     action = last.get("type")
     retry_id = last.get("retry_id")
     if (
@@ -158,36 +169,60 @@ async def retry_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         or not retry_id
         or query.data != retry_callback_data(action, retry_id)
     ):
+        # A replay may reference a message that now contains a live Undo button.
+        message_key = "INVALID_OR_STALE_ACTION" if last else "NO_ACTION_TO_RETRY"
+        with suppress(TelegramError):
+            await query.answer(MESSAGES[message_key], show_alert=True)
+        return
+    if not await gate_callback(query, context):
+        return
+    payload = last.get("payload")
+    if action in ("create", "update", "togglepub") and not isinstance(payload, dict):
         await query.edit_message_text(MESSAGES["INVALID_OR_STALE_ACTION"])
         return
-    if action == "create":
-        # Reuse context.user_data fields
-        context.user_data[K_TITLE] = last.get("payload", {}).get(
-            "title", context.user_data.get(K_TITLE)
-        )
-        context.user_data[K_BODY] = last.get("payload", {}).get(
-            "body", context.user_data.get(K_BODY)
-        )
-        context.user_data[K_PUBLISHED_AT] = last.get("payload", {}).get(
-            "published_at", context.user_data.get(K_PUBLISHED_AT)
-        )
-        await _submit_create_post(query, context)
-    elif action == "update":
-        context.user_data[K_PUBLISHED_AT] = last.get("payload", {}).get("published_at")
-        context.user_data[K_TITLE] = last.get("payload", {}).get("title")
-        context.user_data[K_BODY] = last.get("payload", {}).get("body")
-        context.user_data[K_FINAL_SLUG] = last.get("payload", {}).get("slug", last.get("slug"))
-        context.user_data[K_CURRENT_SLUG] = last.get("slug")
-        await _submit_update_post(query, context)
-    elif action in ("togglepub", "delete"):
-        slug = last.get("slug")
+    slug = last.get("slug")
+    if action in ("update", "togglepub", "delete"):
         if not isinstance(slug, str) or not is_valid_slug(slug):
             await query.edit_message_text(MESSAGES["INVALID_SLUG"])
             return
-        if action == "togglepub":
-            await apply_publish_toggle(query, context, user_id, slug, last.get("payload", {}))
-        else:
-            await schedule_delete_with_undo(update, context, slug)
+    if action in ("create", "update"):
+        payload = _post_retry_payload(payload, slug if action == "update" else None)
+        if payload is None:
+            await query.edit_message_text(MESSAGES["INVALID_OR_STALE_ACTION"])
+            return
+    if action == "togglepub":
+        if "published_at" not in payload or (
+            payload["published_at"] is not None and not isinstance(payload["published_at"], str)
+        ):
+            await query.edit_message_text(MESSAGES["INVALID_OR_STALE_ACTION"])
+            return
+
+    outcome_messages = {
+        "update": "UPDATE_OUTCOME_UNKNOWN",
+        "togglepub": "PUBLISH_OUTCOME_UNKNOWN",
+        "delete": "DELETE_OUTCOME_UNKNOWN",
+    }
+    fingerprint = last.get("fingerprint")
+    if action in outcome_messages:
+        if last.get("rejected") is not True:
+            await query.edit_message_text(MESSAGES[outcome_messages[action]].format(slug=slug))
+            return
+        if not isinstance(fingerprint, str) or len(fingerprint) != 64:
+            await query.edit_message_text(MESSAGES["POST_ACTION_STALE"])
+            return
+
+    if action == "create":
+        if last.get("rejected") is not True:
+            await query.edit_message_text(MESSAGES["CREATE_OUTCOME_UNKNOWN"])
+            return
+        await _submit_create_post(query, context, payload)
+    elif action == "update":
+        await _submit_update_post(query, context, slug, payload, fingerprint=fingerprint)
+    elif action == "togglepub":
+        await apply_publish_toggle(query, context, user_id, slug, payload, fingerprint=fingerprint)
+    elif action == "delete":
+        target = DeleteTarget(users_data[user_id].api_key, slug, fingerprint)
+        await schedule_delete_with_undo(update, context, target, retry_action=last)
     else:
         await query.edit_message_text(MESSAGES["UNSUPPORTED_RETRY"])
 

@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import httpx
 from telegram import InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 from telegram.helpers import escape_markdown
 
@@ -262,7 +263,9 @@ async def api_call(
     context: Optional[ContextTypes.DEFAULT_TYPE] = None,
     chat_id: Optional[int] = None,
 ) -> Tuple[Optional[httpx.Response], Optional[dict]]:
-    """Call Mataroa API and return (response, parsed_json) with a single retry on error."""
+    """Return the Mataroa response and JSON, with retries for eligible methods."""
+    # This client sends create requests without an idempotency key.
+    retry = retry and method.upper() != "POST"
     url = API_URL if slug is None else f"{API_URL}{slug}/"
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -335,6 +338,10 @@ def http_2xx(response: Optional[httpx.Response]) -> bool:
     return bool(response is not None and 200 <= response.status_code < 300)
 
 
+def definite_write_rejection(response: Optional[httpx.Response]) -> bool:
+    return response is not None and 400 <= response.status_code < 500 and response.status_code not in (408, 499)
+
+
 def payload_ok(data: object) -> bool:
     return isinstance(data, dict) and bool(data.get("ok"))
 
@@ -352,6 +359,15 @@ def with_status(message: str, response: Optional[httpx.Response]) -> str:
 
 
 # ---------- Messaging Helper ----------
+def telegram_request_not_sent(error: TelegramError) -> bool:
+    # PTB preserves the HTTPX error when obtaining a connection fails.
+    return isinstance(error.__cause__, (httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError))
+
+
+def telegram_edit_unchanged(error: Exception) -> bool:
+    return isinstance(error, BadRequest) and str(error).casefold().startswith("message is not modified")
+
+
 async def send_or_edit(
     update: Update,
     text: str,

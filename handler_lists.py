@@ -11,8 +11,10 @@ from constants import (
     CB_LIST_PAGE_PREFIX,
     CB_LIST_PREFIX,
     CB_LIST_REFRESH,
+    CB_TOGGLEPUB_PREFIX,
     K_LIST_STATE,
     K_POSTS_CACHE,
+    K_POSTS_CACHE_REVISION,
     LIST_COOLDOWN_SEC,
     MESSAGES,
     POSTS_CACHE_TTL,
@@ -20,13 +22,16 @@ from constants import (
 from handler_state import (
     gate_callback,
     get_list_state,
-    record_retry_action,
+    invalidate_posts_cache,
+    prepare_post_patch,
+    resolve_post_action,
     resolve_token_to_slug,
 )
 from handler_ui import build_list_message, build_manage_post_view, retry_keyboard
 from handler_utils import (
     api_call,
     cooldown_ok,
+    definite_write_rejection,
     ensure_allowed,
     ensure_api_key_or_prompt,
     ensure_private,
@@ -35,7 +40,6 @@ from handler_utils import (
     is_valid_slug,
     now_date_str,
     payload_ok,
-    post_details,
     safe_chat_id,
     with_status,
 )
@@ -45,12 +49,17 @@ from storage import save_users_data, users_data
 async def fetch_posts_for_user(
     user_id: int, context: ContextTypes.DEFAULT_TYPE, *, chat_id: Optional[int] = None
 ) -> Tuple[Optional[List[dict]], Optional[httpx.Response]]:
-    api_key = users_data[user_id].api_key
     # Cache to reduce API calls
     cache = context.user_data.get(K_POSTS_CACHE)
     if cache and time.monotonic() - cache.get("ts", 0) < POSTS_CACHE_TTL:
         return cache.get("posts"), None
-    response, data = await api_call("GET", api_key, context=context, chat_id=chat_id)
+    for _ in range(2):
+        revision = context.user_data.get(K_POSTS_CACHE_REVISION, 0)
+        response, data = await api_call("GET", users_data[user_id].api_key, context=context, chat_id=chat_id)
+        if revision == context.user_data.get(K_POSTS_CACHE_REVISION, 0):
+            break
+    else:
+        return None, None
     if isinstance(data, dict) and (http_2xx(response) or payload_ok(data)):
         data = data.get("post_list")
     elif not (http_2xx(response) and isinstance(data, list)):
@@ -140,7 +149,7 @@ async def list_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     qd = query.data
     if qd == CB_LIST_REFRESH:
-        context.user_data.pop(K_POSTS_CACHE, None)
+        invalidate_posts_cache(context)
     chat_id = safe_chat_id(query=query)
     posts, response = await fetch_posts_for_user(user_id, context, chat_id=chat_id)
     if posts is None:
@@ -158,12 +167,15 @@ async def list_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             state["page"] = max(1, state.get("page", 1) - 1)
     elif qd.startswith(f"{CB_LIST_PREFIX}manage:"):
         tok = qd.split(":", 2)[2]
-        slug = resolve_token_to_slug(context, tok) if tok else None
+        slug = resolve_token_to_slug(context, tok, allow_legacy=True) if tok else None
         if not slug or not is_valid_slug(slug):
             await query.edit_message_text(MESSAGES["INVALID_OR_STALE_ACTION"])
             return
         post = next((p for p in posts if p.get("slug") == slug), None)
-        text, markup = build_manage_post_view(post or {}, slug, context)
+        if post is None:
+            await query.edit_message_text(MESSAGES["POST_ACTION_STALE"])
+            return
+        text, markup = build_manage_post_view(post, slug, context)
         await query.edit_message_text(
             text,
             parse_mode="MarkdownV2",
@@ -189,40 +201,45 @@ async def toggle_publish_handler(update: Update, context: ContextTypes.DEFAULT_T
     user_id = await ensure_api_key_or_prompt(update, context)
     if not user_id:
         return
-    api_key = users_data[user_id].api_key
-    tok = query.data.split(":", 1)[1]
-    slug = resolve_token_to_slug(context, tok)
-    if not slug or not is_valid_slug(slug):
-        await query.edit_message_text(MESSAGES["INVALID_OR_STALE_ACTION"])
+    mode, _, token = query.data[len(CB_TOGGLEPUB_PREFIX):].partition(":")
+    reference = resolve_post_action(context, token)
+    if mode not in ("publish", "unpublish") or reference is None:
+        await query.edit_message_text(MESSAGES["POST_ACTION_STALE"])
         return
-    chat_id = safe_chat_id(query=query)
-    response, data = await api_call("GET", api_key, slug=slug, context=context, chat_id=chat_id)
-    post = post_details(response, data)
-    if post is None:
-        await query.edit_message_text(with_status(MESSAGES["FAILED_FETCH_FOR_TOGGLE"], response))
-        return
-    payload = {"published_at": None if post.get("published_at") else now_date_str()}
-    await apply_publish_toggle(query, context, user_id, slug, payload)
+    slug, fingerprint = reference
+    payload = {"published_at": now_date_str() if mode == "publish" else None}
+    await apply_publish_toggle(query, context, user_id, slug, payload, fingerprint=fingerprint)
 
 
 async def apply_publish_toggle(
-    query: Any, context: ContextTypes.DEFAULT_TYPE, user_id: int, slug: str, payload: dict
+    query: Any, context: ContextTypes.DEFAULT_TYPE, user_id: int, slug: str, payload: dict, *, fingerprint: str
 ) -> None:
     user = users_data[user_id]
-    action = await record_retry_action(user, "togglepub", slug=slug, payload=payload)
-
     chat_id = safe_chat_id(query=query)
+    action = await prepare_post_patch(context, user_id, "togglepub", slug, payload, fingerprint, chat_id=chat_id)
+    if action is None:
+        invalidate_posts_cache(context)
+        await query.edit_message_text(MESSAGES["POST_ACTION_STALE"])
+        return
     response, data = await api_call(
-        "PATCH", user.api_key, slug=slug, payload=payload, context=context, chat_id=chat_id
+        "PATCH", user.api_key, slug=slug, payload=payload, retry=False
     )
     if not (http_2xx(response) or payload_ok(data)):
-        with suppress(Exception):
+        if not definite_write_rejection(response):
+            invalidate_posts_cache(context)
+            await query.edit_message_text(with_status(MESSAGES["PUBLISH_OUTCOME_UNKNOWN"], response))
+        elif response.status_code in (404, 410):
+            invalidate_posts_cache(context)
+            await query.edit_message_text(with_status(MESSAGES["FAILED_TOGGLE_PUBLISH"], response))
+        else:
+            action["rejected"] = True
+            await save_users_data()
             await query.edit_message_text(
                 with_status(MESSAGES["FAILED_TOGGLE_PUBLISH"], response), reply_markup=retry_keyboard(action)
             )
         return
 
-    context.user_data.pop(K_POSTS_CACHE, None)
+    invalidate_posts_cache(context)
     user.last_action = {}
     with suppress(Exception):
         await save_users_data()

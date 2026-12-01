@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 import storage
@@ -10,3 +12,12 @@ def isolate_users_data(monkeypatch, tmp_path):
     storage.users_data.clear()
     yield
     storage.users_data.clear()
+
+
+@pytest.fixture
+def due_delete_job():
+    def make_due(job):
+        job.data["ready_at"] = asyncio.get_running_loop().time()
+        return job
+
+    return make_due
