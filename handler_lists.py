@@ -14,6 +14,7 @@ from constants import (
     CB_TOGGLEPUB_PREFIX,
     K_LIST_STATE,
     K_POSTS_CACHE,
+    K_POSTS_CACHE_EVICT_JOB,
     K_POSTS_CACHE_REVISION,
     LIST_COOLDOWN_SEC,
     MESSAGES,
@@ -44,13 +45,37 @@ from handler_utils import (
 from storage import save_users_data, users_data
 
 
+async def _evict_posts_cache_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    cache = context.user_data.get(K_POSTS_CACHE)
+    if cache is not None and cache.get("ts") == context.job.data:
+        context.user_data.pop(K_POSTS_CACHE, None)
+    if context.user_data.get(K_POSTS_CACHE_EVICT_JOB) is context.job:
+        context.user_data.pop(K_POSTS_CACHE_EVICT_JOB, None)
+
+
+def _schedule_posts_cache_eviction(context: ContextTypes.DEFAULT_TYPE, user_id: int, ts: float) -> None:
+    old_job = context.user_data.pop(K_POSTS_CACHE_EVICT_JOB, None)
+    if old_job is not None:
+        with suppress(Exception):
+            old_job.schedule_removal()
+    job_queue = getattr(context, "job_queue", None)
+    if job_queue is None:
+        return
+    with suppress(Exception):
+        context.user_data[K_POSTS_CACHE_EVICT_JOB] = job_queue.run_once(
+            _evict_posts_cache_job, POSTS_CACHE_TTL, user_id=user_id, data=ts
+        )
+
+
 async def fetch_posts_for_user(
     user_id: int, context: ContextTypes.DEFAULT_TYPE, *, chat_id: Optional[int] = None
 ) -> Tuple[Optional[List[dict]], Optional[httpx.Response]]:
     # Cache to reduce API calls
     cache = context.user_data.get(K_POSTS_CACHE)
-    if cache and time.monotonic() - cache.get("ts", 0) < POSTS_CACHE_TTL:
-        return cache.get("posts"), None
+    if cache is not None:
+        if time.monotonic() - cache.get("ts", 0) < POSTS_CACHE_TTL:
+            return cache.get("posts"), None
+        context.user_data.pop(K_POSTS_CACHE, None)
     for _ in range(2):
         revision = context.user_data.get(K_POSTS_CACHE_REVISION, 0)
         response, data = await api_call("GET", users_data[user_id].api_key, context=context, chat_id=chat_id)
@@ -63,7 +88,9 @@ async def fetch_posts_for_user(
     elif not (http_2xx(response) and isinstance(data, list)):
         data = None
     if isinstance(data, list):
-        context.user_data[K_POSTS_CACHE] = {"ts": time.monotonic(), "posts": data}
+        ts = time.monotonic()
+        context.user_data[K_POSTS_CACHE] = {"ts": ts, "posts": data}
+        _schedule_posts_cache_eviction(context, user_id, ts)
         return data, response
     return None, response
 

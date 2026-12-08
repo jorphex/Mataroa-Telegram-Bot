@@ -9,6 +9,8 @@ POSTS_CACHE_TTL = 10.0
 HTTP_TIMEOUT = 12.0
 MAX_PREVIEW_CHARS = 3900  # safe cap below Telegram 4096 limit
 MAX_RICH_PREVIEW_CHARS = 32768
+MAX_DRAFT_CHARS = 65536
+MAX_POST_TOKENS = 200
 MAX_BUTTON_TEXT = 64
 MAX_COPY_TEXT_CHARS = 256
 
@@ -83,6 +85,7 @@ MESSAGES: Dict[str, str] = {
     "REMOVED_LAST_CHUNK": "↩️ Removed last chunk.",
     "NOTHING_TO_UNDO": "Nothing to undo.",
     "DRAFT_EMPTY": "Draft is empty. Add content first.",
+    "DRAFT_TOO_LONG": "⚠️ Draft limit reached ({limit} characters). Use /done, /clear, or Undo last.",
     "CHOOSE_PUBLICATION_OPTION": "Choose publication option:",
 
     # Update flow
@@ -242,6 +245,7 @@ K_UNDO_STACK = "undo_stack"
 K_LIST_STATE = "list_state"
 K_POSTS_CACHE = "posts_cache"
 K_POSTS_CACHE_REVISION = "posts_cache_revision"
+K_POSTS_CACHE_EVICT_JOB = "posts_cache_evict_job"
 K_SAVE_JOB = "save_job"
 
 

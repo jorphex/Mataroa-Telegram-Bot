@@ -13,6 +13,7 @@ from constants import (
     CB_SETTINGS_MODE,
     CB_SETTINGS_PREV_PREFIX,
     DEFAULT_PREVIEW_LENGTH,
+    LIST_COOLDOWN_SEC,
     MESSAGES,
 )
 from handler_delete import DeleteTarget, schedule_delete_with_undo
@@ -21,13 +22,14 @@ from handler_posts import _submit_create_post, _submit_update_post
 from handler_state import gate_callback, retry_callback_data
 from handler_utils import (
     api_call,
+    cooldown_ok,
     ensure_allowed,
     ensure_api_key_or_prompt,
     ensure_private,
     http_2xx,
     is_valid_slug,
     safe_chat_id,
-    save_users_data,
+    schedule_users_data_save,
     with_status,
 )
 from storage import users_data
@@ -104,7 +106,7 @@ async def settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         u.settings["confirm_before_delete"] = not u.settings.get(
             "confirm_before_delete", True
         )
-    await save_users_data()
+    await schedule_users_data_save(context)
     # Re-render
     try:
         await query.edit_message_text(build_settings_text(user_id), reply_markup=build_settings_keyboard())
@@ -118,12 +120,17 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not await ensure_private(update, context):
         return
+    if not cooldown_ok(context, key="status", threshold=LIST_COOLDOWN_SEC):
+        await update.message.reply_text(MESSAGES["PLEASE_WAIT"])
+        return
     user_id = await ensure_api_key_or_prompt(update, context)
     if not user_id:
         return
     api_key = users_data[user_id].api_key
     start = time.monotonic()
-    response, _ = await api_call("GET", api_key, context=context, chat_id=safe_chat_id(update))
+    response, _ = await api_call(
+        "GET", api_key, parse_json=False, context=context, chat_id=safe_chat_id(update)
+    )
     elapsed_ms = int((time.monotonic() - start) * 1000)
     if http_2xx(response):
         await update.message.reply_text(MESSAGES["STATUS_API_REACHABLE"].format(ms=elapsed_ms))

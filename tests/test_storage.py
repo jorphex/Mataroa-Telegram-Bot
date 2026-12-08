@@ -69,3 +69,25 @@ async def test_load_and_resave_legacy_users_and_newest_drafts(tmp_path):
     saved_drafts = storage.users_data[43].drafts
     assert list(saved_drafts.keys()) == sorted(str(i) for i in range(2, DRAFTS_MAX + 2))
     assert all(draft["parts"] == ["  body\n"] for draft in saved_drafts.values())
+
+
+@pytest.mark.asyncio
+async def test_save_users_data_writes_compact_json_without_dead_or_duplicate_fields(tmp_path):
+    storage.users_data[1] = storage.UserData(
+        api_key="key",
+        title="dead",
+        body="dead",
+        published_at="2026-01-01",
+        draft_title="Title",
+        draft_parts=["chunk1"],
+        undo_stack=["chunk1"],
+    )
+
+    await storage.save_users_data()
+
+    raw = (tmp_path / "users.json").read_text()
+    assert "\n" not in raw
+    user_payload = json.loads(raw)["users"]["1"]
+    assert user_payload["draft_parts"] == ["chunk1"]
+    for omitted in ("title", "body", "published_at", "undo_stack"):
+        assert omitted not in user_payload

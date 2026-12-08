@@ -296,7 +296,7 @@ def build_list_message(
         filtered = [
             p
             for p in filtered
-            if q in (p.get("title", "").lower() + " " + p.get("body", "").lower())
+            if q in (p.get("title") or "").lower() or q in (p.get("body") or "").lower()
         ]
 
     total = len(filtered)

@@ -91,9 +91,14 @@ class UndoUpdateQueue(asyncio.Queue[object]):
         query = item.callback_query if isinstance(item, Update) else None
         if app is not None and app.running and query and isinstance(query.data, str):
             if query.data.startswith(CB_UNDO_DELETE_PREFIX):
-                # Undo only cancels a pending delete. Keep conversation updates serial.
-                app.create_task(app.process_update(item), update=item)
-                return
+                user = query.from_user
+                allowed = handler_utils.allowed_user_ids()
+                if user is not None and (allowed is None or user.id in allowed):
+                    pending = app.user_data.get(user.id, {}).get("pending_deletes")
+                    if pending and query.data in pending:
+                        # Undo only cancels a pending delete. Keep conversation updates serial.
+                        app.create_task(app.process_update(item), update=item)
+                        return
         super().put_nowait(item)
 
 

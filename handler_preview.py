@@ -1,3 +1,4 @@
+import asyncio
 from html import escape
 
 from markdown_it import MarkdownIt
@@ -55,7 +56,7 @@ async def rich_preview(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     chat_id = update.effective_chat.id
     thread_id = getattr(query.message, "message_thread_id", None)
     if len(metadata) + len(body) <= MAX_RICH_PREVIEW_CHARS:
-        rendered = markdown_renderer.render(body)
+        rendered = await asyncio.to_thread(markdown_renderer.render, body)
         # Telegram represents tables as rows directly under the table.
         for tag in ("thead", "tbody"):
             rendered = rendered.replace(f"<{tag}>\n", "").replace(f"</{tag}>\n", "")

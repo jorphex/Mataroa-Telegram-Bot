@@ -257,6 +257,7 @@ async def api_call(
     payload: Optional[dict] = None,
     *,
     retry: bool = True,
+    parse_json: bool = True,
     context: Optional[ContextTypes.DEFAULT_TYPE] = None,
     chat_id: Optional[int] = None,
 ) -> Tuple[Optional[httpx.Response], Optional[dict]]:
@@ -276,7 +277,7 @@ async def api_call(
         )
         data = None
         if response is not None:
-            if response.status_code == 204:
+            if not parse_json or response.status_code == 204:
                 return response, None
             ct = (response.headers.get("Content-Type", "") or "").lower()
             if response.content and "application/json" in ct:

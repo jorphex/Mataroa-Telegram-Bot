@@ -909,3 +909,136 @@ async def test_publish_toggle_retry_reuses_payload_and_refreshes_list(monkeypatc
     assert context.user_data[K_POSTS_CACHE]["posts"] == []
     assert users_data[1].last_action == {}
     assert query.edits[-1][1]["parse_mode"] == "MarkdownV2"
+
+
+@pytest.mark.asyncio
+async def test_status_command_skips_json_parse_and_enforces_cooldown(monkeypatch):
+    users_data[1] = UserData(api_key="key")
+    api_call = AsyncMock(return_value=(httpx.Response(200), None))
+    monkeypatch.setattr(handler_settings, "api_call", api_call)
+    context = FakeContext()
+    message = FakeMessage("/status")
+    message.chat_id = 10
+    update = SimpleNamespace(
+        message=message,
+        callback_query=None,
+        effective_user=message.from_user,
+        effective_chat=SimpleNamespace(id=10, type="private"),
+    )
+
+    await handler_settings.status_command(update, context)
+    await handler_settings.status_command(update, context)
+
+    api_call.assert_awaited_once()
+    assert api_call.await_args.kwargs["parse_json"] is False
+    assert message.replies[-1][0] == MESSAGES["PLEASE_WAIT"]
+
+
+def test_token_for_slug_evicts_oldest_entries_past_cap(monkeypatch):
+    monkeypatch.setattr(handler_state, "MAX_POST_TOKENS", 2)
+    context = FakeContext()
+
+    t1 = handler_state.token_for_slug(context, "first")
+    t2 = handler_state.token_for_slug(context, "second")
+    t3 = handler_state.token_for_slug(context, "third")
+
+    assert handler_state.resolve_managed_slug(context, t1) is None
+    assert handler_state.resolve_managed_slug(context, t2) == "second"
+    assert handler_state.resolve_managed_slug(context, t3) == "third"
+    assert len(context.user_data["tokens"]) == 2
+    assert len(context.user_data["rev_tokens"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_fetch_posts_drops_expired_cache_and_schedules_eviction(monkeypatch):
+    users_data[1] = UserData(api_key="key")
+    scheduled = []
+
+    class FakeJob:
+        def __init__(self, cb, data=None):
+            self.cb = cb
+            self.data = data
+            self.removed = False
+
+        def schedule_removal(self):
+            self.removed = True
+
+    class FakeJobQueue:
+        def run_once(self, cb, delay, **kwargs):
+            job = FakeJob(cb, data=kwargs.get("data"))
+            scheduled.append((job, delay, kwargs))
+            return job
+
+    context = FakeContext()
+    context.job_queue = FakeJobQueue()
+    context.user_data[K_POSTS_CACHE] = {"ts": -100.0, "posts": [{"slug": "stale"}]}
+    monkeypatch.setattr(handler_lists, "api_call", AsyncMock(return_value=(httpx.Response(500), None)))
+
+    posts, _ = await handler_lists.fetch_posts_for_user(1, context)
+    assert posts is None
+    assert K_POSTS_CACHE not in context.user_data
+
+    monkeypatch.setattr(handler_lists, "api_call", AsyncMock(return_value=(httpx.Response(200), [{"slug": "live"}])))
+    posts, _ = await handler_lists.fetch_posts_for_user(1, context)
+    assert posts == [{"slug": "live"}]
+    assert len(scheduled) == 1
+
+    context.job = scheduled[0][0]
+    await scheduled[0][0].cb(context)
+    assert K_POSTS_CACHE not in context.user_data
+
+
+@pytest.mark.asyncio
+async def test_draft_undo_and_size_cap_without_duplicate_undo_stack(monkeypatch):
+    monkeypatch.setattr(handler_drafts, "schedule_users_data_save", AsyncMock())
+    monkeypatch.setattr(handler_drafts, "MAX_DRAFT_CHARS", 10)
+    users_data[1] = UserData(api_key="key", draft_title="T")
+    context = FakeContext()
+
+    assert await handler_drafts._append_draft_part(context, 1, "12345") is True
+    assert await handler_drafts._append_draft_part(context, 1, "678901") is False
+    assert users_data[1].draft_parts == ["12345"]
+    assert users_data[1].undo_stack == []
+    assert K_UNDO_STACK not in context.user_data
+
+    query = FakeQuery(user_id=1)
+    await handler_drafts.draft_undo_cb(query.as_update(), context)
+    assert users_data[1].draft_parts == []
+    assert query.edits[-1][0] == MESSAGES["REMOVED_LAST_CHUNK"]
+
+
+def test_undo_update_queue_only_fast_paths_active_pending_delete(monkeypatch):
+    import mataroa
+    from telegram import Update
+
+    created = []
+    queue = mataroa.UndoUpdateQueue()
+    queue.application = SimpleNamespace(
+        running=True,
+        user_data={1: {"pending_deletes": {"undodel:live": object()}}},
+        create_task=lambda coro, **kwargs: created.append((coro, kwargs)),
+        process_update=lambda item: ("processed", item),
+    )
+
+    def make_update(user_id: int, data: str) -> Update:
+        return Update.de_json(
+            {
+                "update_id": 1,
+                "callback_query": {
+                    "id": "cb1",
+                    "from": {"id": user_id, "is_bot": False, "first_name": "U"},
+                    "chat_instance": "ci",
+                    "data": data,
+                },
+            },
+            bot=None,
+        )
+
+    queue.put_nowait(make_update(1, "undodel:unknown"))
+    queue.put_nowait(make_update(2, "undodel:live"))
+    assert len(created) == 0
+    assert queue.qsize() == 2
+
+    queue.put_nowait(make_update(1, "undodel:live"))
+    assert len(created) == 1
+    assert queue.qsize() == 2

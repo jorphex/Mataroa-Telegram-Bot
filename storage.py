@@ -26,6 +26,7 @@ USERS_JSON_PATH = os.path.join(CONFIG_DIR, "users.json")
 
 users_data: Dict[int, "UserData"] = {}  # user_id -> UserData
 _users_data_lock: Optional[asyncio.Lock] = None
+_ensured_config_dir: Optional[str] = None
 
 
 @dataclass
@@ -81,12 +82,16 @@ def _get_users_data_lock() -> asyncio.Lock:
 # ---------- Secure Config Helpers ----------
 async def ensure_config_dir() -> None:
     """Ensure the config directory exists with secure permissions where possible."""
+    global _ensured_config_dir
+    if _ensured_config_dir == CONFIG_DIR and os.path.isdir(CONFIG_DIR):
+        return
     try:
         Path(CONFIG_DIR).mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(CONFIG_DIR, 0o700)
         except Exception:
             pass
+        _ensured_config_dir = CONFIG_DIR
     except Exception as e:
         logger.error("Failed to ensure config dir: %s", e)
 
@@ -158,7 +163,7 @@ async def load_users_data() -> None:
             users_data.clear()
             return
         try:
-            json_data = json.loads(data)
+            json_data = await asyncio.to_thread(json.loads, data)
         except JSONDecodeError as e:
             logger.warning("Failed to parse %s: %s", USERS_JSON_PATH, e)
             users_data.clear()
@@ -227,22 +232,36 @@ async def load_users_data() -> None:
         users_data.clear()
 
 
+def _serialize_user(
+    user: UserData, *, last_action: Optional[dict[str, Any]] = None
+) -> dict[str, Any]:
+    return {
+        "api_key": user.api_key,
+        "draft_title": user.draft_title,
+        "draft_parts": user.draft_parts,
+        "drafts": user.drafts,
+        "last_action": user.last_action if last_action is None else last_action,
+        "settings": user.settings,
+    }
+
+
 async def save_users_data(
     *, updated_user: tuple[int, UserData] | None = None, updated_retry: tuple[int, dict[str, Any]] | None = None
 ) -> None:
     await ensure_config_dir()
     async with _get_users_data_lock():
-        snapshot = {str(k): v.__dict__ for k, v in users_data.items()}
+        snapshot = {str(k): _serialize_user(v) for k, v in users_data.items()}
         if updated_user is not None:
             user_id, user = updated_user
-            snapshot[str(user_id)] = user.__dict__
+            snapshot[str(user_id)] = _serialize_user(user)
         elif updated_retry is not None:
             user_id, action = updated_retry
             user = users_data[user_id]
-            snapshot[str(user_id)] = {**user.__dict__, "last_action": action}
+            snapshot[str(user_id)] = _serialize_user(user, last_action=action)
+        encoded = json.dumps({"users": snapshot}, separators=(",", ":"), sort_keys=True)
         tmp_path = USERS_JSON_PATH + ".tmp"
         async with aiofiles.open(tmp_path, "w") as f:
-            await f.write(json.dumps({"users": snapshot}, indent=2, sort_keys=True))
+            await f.write(encoded)
         try:
             os.chmod(tmp_path, 0o600)
         except Exception:
@@ -252,7 +271,3 @@ async def save_users_data(
             users_data[user_id] = user
         elif updated_retry is not None:
             user.last_action = action
-        try:
-            os.chmod(USERS_JSON_PATH, 0o600)
-        except Exception:
-            pass

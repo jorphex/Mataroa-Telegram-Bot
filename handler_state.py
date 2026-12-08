@@ -25,12 +25,14 @@ from constants import (
     K_POST_TOKENS,
     K_POST_TOKENS_BY_SLUG,
     K_POSTS_CACHE,
+    K_POSTS_CACHE_EVICT_JOB,
     K_POSTS_CACHE_REVISION,
     K_TITLE,
     K_UNDO_STACK,
     K_UPDATE_EDIT,
     K_UPDATE_PROMPT_ID,
     K_WORKFLOW,
+    MAX_POST_TOKENS,
     MESSAGES,
 )
 from handler_utils import api_call, cooldown_ok, http_2xx, is_valid_slug
@@ -77,6 +79,10 @@ def workflow_callback_data(context: ContextTypes.DEFAULT_TYPE, action: str) -> s
 
 def invalidate_posts_cache(context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop(K_POSTS_CACHE, None)
+    evict_job = context.user_data.pop(K_POSTS_CACHE_EVICT_JOB, None)
+    if evict_job is not None:
+        with suppress(Exception):
+            evict_job.schedule_removal()
     context.user_data[K_POSTS_CACHE_REVISION] = context.user_data.get(K_POSTS_CACHE_REVISION, 0) + 1
 
 
@@ -235,6 +241,12 @@ def token_for_slug(context: ContextTypes.DEFAULT_TYPE, slug: str, *, fingerprint
         token = _new_short_id(token_to_post, prefix="p.")
         token_to_post[token] = target
         slug_to_token[slot] = token
+        while len(token_to_post) > MAX_POST_TOKENS:
+            oldest_token, oldest_target = next(iter(token_to_post.items()))
+            del token_to_post[oldest_token]
+            oldest_slot = (oldest_target[0], oldest_target[1] is not None)
+            if slug_to_token.get(oldest_slot) == oldest_token:
+                del slug_to_token[oldest_slot]
     return token
 
 
@@ -276,7 +288,7 @@ def _clear_active_draft(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> Non
     """Clear active in-memory and persistent draft state for a user."""
     context.user_data.pop(K_TITLE, None)
     context.user_data[K_BODY_PARTS] = []
-    context.user_data[K_UNDO_STACK] = []
+    context.user_data.pop(K_UNDO_STACK, None)
     u = users_data[user_id]
     u.draft_title = ""
     u.draft_parts = []
@@ -326,11 +338,11 @@ def _set_active_draft(
 ) -> None:
     context.user_data[K_TITLE] = title
     set_draft_parts(context, parts)
-    context.user_data[K_UNDO_STACK] = list(parts)
+    context.user_data.pop(K_UNDO_STACK, None)
     u = users_data[user_id]
     u.draft_title = title
     u.draft_parts = list(parts)
-    u.undo_stack = list(parts)
+    u.undo_stack = []
 
 
 async def gate_callback(query: Any, context: ContextTypes.DEFAULT_TYPE) -> bool:
